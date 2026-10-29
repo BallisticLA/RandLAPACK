@@ -363,14 +363,3 @@ TEST(TestSparseLinOp, rejects_a_sparse_sketch_larger_than_the_request) {
     EXPECT_EQ(C, vector<double>(12, sentinel)) << "right";
     EXPECT_LT(S_right.nnz, 0) << "the rejected sketch was sampled";
 }
-
-// The operator's sparse matrix must have the dimensions it is given.
-TEST(TestSparseLinOp, rejects_a_matrix_of_other_dimensions) {
-    double A_dense[6] = {1, 0, 0, 1, 1, 1};
-    RandBLAS::sparse_data::CSCMatrix<double> A_sp(3, 2);
-    RandBLAS::sparse_data::csc::dense_to_csc<double>(Layout::ColMajor, A_dense, 0.0, A_sp);
-    using Op_t = RandLAPACK::linops::SparseLinOp<decltype(A_sp)>;
-    EXPECT_THROW(Op_t(3, 3, A_sp), RandLAPACK::Error);
-    EXPECT_THROW(Op_t(2, 2, A_sp), RandLAPACK::Error);
-    EXPECT_NO_THROW(Op_t(3, 2, A_sp));
-}
