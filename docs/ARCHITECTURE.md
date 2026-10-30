@@ -44,7 +44,9 @@ flowchart TD
     RB --> BPP
     LPP --> BPP
     BPP --> BLAS[(BLAS/LAPACK backend:<br/>oneMKL, OpenBLAS, AOCL, Accelerate)]
-    GPU --> CUDALIBS[(cuBLAS, cuSOLVER)]
+    GPU --> LPP
+    LPP -. CUDA builds .-> CUDALIBS[(cuBLAS, cuSOLVER)]
+    BPP -. CUDA builds .-> CUDALIBS
 ```
 
 ## Directory map
@@ -75,8 +77,9 @@ RandLAPACK/                     (repository root)
 |   |                           dense, sparse, symmetric, composite,
 |   |                           power, transposed, scaled-identity and
 |   |                           stacked operators) used by matrix-free drivers
-|   |-- gpu_functions/          CUDA kernels and cuSOLVER dispatch helpers
-|   |                           (compiled only by a CUDA compiler)
+|   |-- gpu_functions/          CUDA kernels, CUDA error checks, and RAII
+|   |                           device memory over BLAS++ (compiled only
+|   |                           by a CUDA compiler)
 |   |-- misc/                   rl_util.hh, rl_pdkernels.hh, rl_thread_caps.hh
 |   `-- testing/                matrix generators, matrix file readers and
 |                               test utilities that ship with the library

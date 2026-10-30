@@ -12,34 +12,13 @@
 #endif
 
 #include "rl_cuda_macros.hh"
+#include "rl_device_memory.hh"
 #include <cuda.h>
 #include <cuda_runtime.h>
-#include <cusolverDn.h>
 #include <cooperative_groups.h>
-#include <type_traits>
+#include <algorithm>
 
 namespace RandLAPACK::cuda_kernels {
-
-// cuSOLVER's ormqr interface is typed by precision; these templates infer
-// the element type from the arguments and dispatch to the S or D symbol at
-// compile time (if constexpr), so the indirection has no runtime cost.
-template <typename T>
-inline cusolverStatus_t cusolver_ormqr_buffer_size(cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, int m, int n, int k, const T* A, int lda, const T* tau, const T* C, int ldc, int* lwork) {
-    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>, "cusolver_ormqr_buffer_size supports float and double only");
-    if constexpr (std::is_same_v<T, double>)
-        return cusolverDnDormqr_bufferSize(handle, side, trans, m, n, k, A, lda, tau, C, ldc, lwork);
-    else
-        return cusolverDnSormqr_bufferSize(handle, side, trans, m, n, k, A, lda, tau, C, ldc, lwork);
-}
-template <typename T>
-inline cusolverStatus_t cusolver_ormqr(cusolverDnHandle_t handle, cublasSideMode_t side, cublasOperation_t trans, int m, int n, int k, const T* A, int lda, const T* tau, T* C, int ldc, T* work, int lwork, int* dev_info) {
-    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>, "cusolver_ormqr supports float and double only");
-    if constexpr (std::is_same_v<T, double>)
-        return cusolverDnDormqr(handle, side, trans, m, n, k, A, lda, tau, C, ldc, work, lwork, dev_info);
-    else
-        return cusolverDnSormqr(handle, side, trans, m, n, k, A, lda, tau, C, ldc, work, lwork, dev_info);
-}
-
 
 // This conditional allows us to make sure that the cuda kernels are only compiled with nvcc.
 #ifdef USE_CUDA
@@ -449,22 +428,11 @@ __global__ void col_swap_gpu_kernel(
     int64_t ldac,
     int64_t const* idx
 ) {
-    //The commented-out method should be faster, but apparently, something is off with it.
-    /*
-    for (int64_t colIdx = threadIdx.x + blockDim.x * blockIdx.x; colIdx < k; colIdx += blockDim.x * gridDim.x) {
-        for (int64_t rowIdx = threadIdx.y + blockDim.y * blockIdx.y; rowIdx < m; rowIdx += blockDim.y * gridDim.y) {
-                int64_t j = idx[colIdx] - 1; 
-                A[colIdx * lda + rowIdx] = A_cpy[j * ldac + rowIdx];
-            }
-        }
-    }
-    */
-
-    int colIdx = blockIdx.x * blockDim.x + threadIdx.x; 
-    int rowIdx = blockIdx.y * blockDim.y + threadIdx.y;
-    if (colIdx < k && rowIdx < m) {
-        int64_t j = idx[colIdx] - 1; 
-        A[colIdx * lda + rowIdx] = A_cpy[j * ldac + rowIdx];
+    // Both grid dimensions stride, so that any m and k fit the grid limits.
+    for (int64_t colIdx = threadIdx.x + (int64_t) blockDim.x * blockIdx.x; colIdx < k; colIdx += (int64_t) blockDim.x * gridDim.x) {
+        int64_t j = idx[colIdx] - 1;
+        for (int64_t rowIdx = threadIdx.y + (int64_t) blockDim.y * blockIdx.y; rowIdx < m; rowIdx += (int64_t) blockDim.y * gridDim.y)
+            A[colIdx * lda + rowIdx] = A_cpy[j * ldac + rowIdx];
     }
 }
 
@@ -537,6 +505,21 @@ __global__ void transposition_gpu(
     }
 }
 
+// Sets the m by n matrix A to alpha. Threads in x run down the columns, so that writes coalesce,
+// and both grid dimensions stride, so that any m and n fit the grid limits.
+template <typename T>
+__global__ void fill_mat_gpu(
+    int64_t m,
+    int64_t n,
+    T* A,
+    int64_t lda,
+    T alpha
+) {
+    for (int64_t j = threadIdx.y + (int64_t) blockDim.y * blockIdx.y; j < n; j += (int64_t) blockDim.y * gridDim.y)
+        for (int64_t i = threadIdx.x + (int64_t) blockDim.x * blockIdx.x; i < m; i += (int64_t) blockDim.x * gridDim.x)
+            A[lda * j + i] = alpha;
+}
+
 template <typename T>
 __global__ void copy_mat_gpu(
     int64_t m,
@@ -564,11 +547,24 @@ __global__ void copy_mat_gpu(
 }
 #endif
 
+namespace internal {
+
+// The wrappers below that allocate do so on a BLAS++ queue over the caller's stream, on the current
+// device, and finish its work before they return. Such a queue costs a cuBLAS handle, and freeing it
+// and the scratch synchronizes the device, so the drivers use the forms that take device scratch instead.
+inline int current_device() {
+    int device = 0;
+    RandLAPACK_CUDA_CHECK(cudaGetDevice(&device), "Failed to get the current device.")
+    return device;
+}
+
+} // namespace internal
+
 // The three reductions below come in two forms. The _async form takes a device pointer for the
 // result and only launches on the stream: it neither allocates nor synchronizes, and the caller
 // copies the result back on the same stream when it needs it. The other form returns the result
-// on the host, through stream-ordered allocation and copies, and synchronizes the stream. The
-// names differ so that a host pointer cannot select the device form.
+// on the host, through device memory and a copy on the stream, which it synchronizes. The names
+// differ so that a host pointer cannot select the device form.
 
 // Stream-ordered: writes to rank_device the first i with |A(i, i)| / |A(0, 0)| < alpha, or n.
 template <typename T>
@@ -600,12 +596,12 @@ void naive_rank_est(
     int64_t& rank
 ) {
 #ifdef USE_CUDA
-    int64_t* rank_device;
-    cudaMallocAsync(&rank_device, sizeof(int64_t), stream);
-    naive_rank_est_async(stream, n, alpha, A, lda, rank_device);
-    cudaMemcpyAsync(&rank, rank_device, sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
-    cudaFreeAsync(rank_device, stream);
-    cudaStreamSynchronize(stream);
+    blas::Queue queue(internal::current_device(), stream);
+    util::DeviceBuffer<int64_t> rank_device(1, queue);
+    util::CompletionGuard done(queue);
+    naive_rank_est_async(stream, n, alpha, A, lda, rank_device.get());
+    blas::device_memcpy(&rank, rank_device.get(), 1, queue);
+    done.finish();
     check_cuda_error_nosync("Failed to run naive_rank_est.")
 #else
     throw std::runtime_error("No CUDA support available.");
@@ -640,12 +636,12 @@ void all_of(
     bool& all_greater
 ) {
 #ifdef USE_CUDA
-    bool* all_greater_device;
-    cudaMallocAsync(&all_greater_device, sizeof(bool), stream);
-    all_of_async(stream, n, alpha, A, all_greater_device);
-    cudaMemcpyAsync(&all_greater, all_greater_device, sizeof(bool), cudaMemcpyDeviceToHost, stream);
-    cudaFreeAsync(all_greater_device, stream);
-    cudaStreamSynchronize(stream);
+    blas::Queue queue(internal::current_device(), stream);
+    util::DeviceBuffer<bool> all_greater_device(1, queue);
+    util::CompletionGuard done(queue);
+    all_of_async(stream, n, alpha, A, all_greater_device.get());
+    blas::device_memcpy(&all_greater, all_greater_device.get(), 1, queue);
+    done.finish();
     check_cuda_error_nosync("Failed to run all_greater.")
 #else
     throw std::runtime_error("No CUDA support available.");
@@ -679,12 +675,12 @@ void max_abs(
     T& result
 ) {
 #ifdef USE_CUDA
-    T* result_device;
-    cudaMallocAsync(&result_device, sizeof(T), stream);
-    max_abs_async(stream, n, A, result_device);
-    cudaMemcpyAsync(&result, result_device, sizeof(T), cudaMemcpyDeviceToHost, stream);
-    cudaFreeAsync(result_device, stream);
-    cudaStreamSynchronize(stream);
+    blas::Queue queue(internal::current_device(), stream);
+    util::DeviceBuffer<T> result_device(1, queue);
+    util::CompletionGuard done(queue);
+    max_abs_async(stream, n, A, result_device.get());
+    blas::device_memcpy(&result, result_device.get(), 1, queue);
+    done.finish();
     check_cuda_error_nosync("Failed to run max_abs.")
 #else
     throw std::runtime_error("No CUDA support available.");
@@ -707,8 +703,8 @@ bool block_is_zero_async(
     bool block_zero = false;
     if (std::isfinite(col_ref)) {
         all_of_async(stream, n, tol * col_ref, A, all_small_device);
-        cudaMemcpyAsync(&block_zero, all_small_device, sizeof(bool), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        RandLAPACK_CUDA_CHECK(cudaMemcpyAsync(&block_zero, all_small_device, sizeof(bool), cudaMemcpyDeviceToHost, stream), "Failed to copy the zero-block test result.")
+        RandLAPACK_CUDA_CHECK(cudaStreamSynchronize(stream), "Failed to run the zero-block test.")
     }
     return block_zero;
 }
@@ -763,11 +759,36 @@ void copy_mat_gpu(
     bool copy_upper_triangle
 ) {
 #ifdef USE_CUDA
+    if (m <= 0 || n <= 0)
+        return;
     dim3 threadsPerBlock(32, 8);
-    dim3 numBlocks((n + threadsPerBlock.x - 1) / threadsPerBlock.x,
-                   (m + threadsPerBlock.y - 1) / threadsPerBlock.y);
+    dim3 numBlocks((unsigned) std::min<int64_t>((n + threadsPerBlock.x - 1) / threadsPerBlock.x, 65535),
+                   (unsigned) std::min<int64_t>((m + threadsPerBlock.y - 1) / threadsPerBlock.y, 65535));
     copy_mat_gpu<<<numBlocks, threadsPerBlock, 0, stream>>>(m, n, A, lda, A_cpy, ldat, copy_upper_triangle);
     check_cuda_error_nosync("Failed to launch copy_mat_gpu.")
+#else
+    throw std::runtime_error("No CUDA support available.");
+#endif
+}
+
+// Sets the m by n matrix A, with leading dimension lda, to alpha.
+template <typename T>
+void fill_mat_gpu(
+    cudaStream_t stream,
+    int64_t m,
+    int64_t n,
+    T* A,
+    int64_t lda,
+    T alpha
+) {
+#ifdef USE_CUDA
+    if (m <= 0 || n <= 0)
+        return;
+    dim3 threadsPerBlock(32, 8);
+    dim3 numBlocks((unsigned) std::min<int64_t>((m + threadsPerBlock.x - 1) / threadsPerBlock.x, 65535),
+                   (unsigned) std::min<int64_t>((n + threadsPerBlock.y - 1) / threadsPerBlock.y, 65535));
+    fill_mat_gpu<<<numBlocks, threadsPerBlock, 0, stream>>>(m, n, A, lda, alpha);
+    check_cuda_error_nosync("Failed to launch fill_mat_gpu.")
 #else
     throw std::runtime_error("No CUDA support available.");
 #endif
@@ -784,9 +805,10 @@ void col_swap_gpu(
     int64_t const* idx
 ) {
 #ifdef USE_CUDA
-    int64_t* idx_copy;
-    cudaMallocAsync(&idx_copy, sizeof(int64_t) * n, stream);
-    check_cuda_error_nosync("Failed to allocate for col_swap_gpu.")
+    blas::Queue queue(internal::current_device(), stream);
+    util::DeviceBuffer<int64_t> idx_buffer(n, queue);
+    util::CompletionGuard done(queue);
+    int64_t* idx_copy = idx_buffer.get();
     constexpr int numThreads = 128;
     dim3 dimBlock(numThreads, 1, 1);
     static int upper_bound = [&] {
@@ -802,8 +824,7 @@ void col_swap_gpu(
     void* kernelArgs[] = {(void*)&m, (void*)&n, (void*)&k, (void*)&A, (void*)&lda, (void*)&idx, (void*)&idx_copy};
     cudaLaunchCooperativeKernel((void*)col_swap_gpu_kernel_sequential<T>, dimGrid, dimBlock, kernelArgs, 0, stream);
     check_cuda_error_nosync("Failed to launch col_swap_gpu sequential.")
-    cudaFreeAsync(idx_copy, stream);
-    check_cuda_error_nosync("Failed to deallocate for col_swap_gpu.")
+    done.finish();
 #else
     throw std::runtime_error("No CUDA support available.");
 #endif
@@ -825,9 +846,11 @@ void col_swap_gpu(
 ) {
 #ifdef USE_CUDA
 
+    if (m <= 0 || k <= 0)
+        return;
     dim3 threadsPerBlock(32, 8);
-    dim3 blocksPerGrid((k + threadsPerBlock.x - 1) / threadsPerBlock.x,
-                         (m + threadsPerBlock.y - 1) / threadsPerBlock.y);
+    dim3 blocksPerGrid((unsigned) std::min<int64_t>((k + threadsPerBlock.x - 1) / threadsPerBlock.x, 65535),
+                       (unsigned) std::min<int64_t>((m + threadsPerBlock.y - 1) / threadsPerBlock.y, 65535));
     col_swap_gpu_kernel<<<blocksPerGrid, threadsPerBlock, 0, stream>>>(m, n, k, A, lda, A_cpy, ldac, idx);
     check_cuda_error_nosync("Failed to launch col_swap_gpu with parallel pivots.")
 #else
@@ -860,12 +883,12 @@ void col_swap_gpu(
     cudaStreamSynchronize(stream);
 */
 #ifdef USE_CUDA
-    int64_t* idx_copy;
-    cudaMallocAsync(&idx_copy, sizeof(int64_t) * k, stream);
-    vec_ell_swap_gpu<T><<<1, 512, 0, stream>>>(m, k, J, idx, idx_copy);
-
-    cudaFreeAsync(idx_copy, stream);
+    blas::Queue queue(internal::current_device(), stream);
+    util::DeviceBuffer<int64_t> idx_copy(k, queue);
+    util::CompletionGuard done(queue);
+    vec_ell_swap_gpu<T><<<1, 512, 0, stream>>>(m, k, J, idx, idx_copy.get());
     check_cuda_error_nosync("Failed to launch col_swap_gpu.")
+    done.finish();
 #else
     throw std::runtime_error("No CUDA support available.");
 #endif
