@@ -48,7 +48,7 @@ enum class ABRIKTermination {
     not_adaptive,    ///< Adaptive mode was off; a single pass was run.
     converged,       ///< Assessed error fell to or below tol over the full assessed rank.
     max_retries,     ///< Retry budget exhausted with the error still above tol.
-    rank_deficient = 4, ///< BK could not grow the Krylov subspace any further.
+    rank_deficient,  ///< BK could not grow the Krylov subspace any further.
     under_delivered, ///< Fewer triplets exist than were asked for; see below.
     saturated        ///< The basis reached the ambient dimension; no room to grow.
 };

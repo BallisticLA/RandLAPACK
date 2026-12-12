@@ -87,8 +87,8 @@ struct BKSubroutines {
 
 /// Reason BK terminated its main loop.
 enum class BKTermination {
-    max_iters_reached,  ///< Reached max_krylov_iters (resumable).
-    rank_deficient = 2, ///< A dead block with refilling off or exhausted (or a failed CQRRT).
+    max_iters_reached, ///< Reached max_krylov_iters (resumable).
+    rank_deficient,    ///< A dead block with refilling off or exhausted (or a failed CQRRT).
     saturated          ///< The basis has as many columns as the ambient dimension allows,
                        ///< including a dead block with refilling on but no room to refill.
 };
