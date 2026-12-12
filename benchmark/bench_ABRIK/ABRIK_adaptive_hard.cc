@@ -44,8 +44,8 @@ Output CSV (long format, one data point per row):
                  benchmark's residual evaluation is excluded in both.
   status       = sweep: converged (residual <= tol over target_rank triplets), running
                  (budget exhausted), under_delivered (fewer than target_rank triplets), or
-                 BK's terminal state (norm_converged, rank_deficient, saturated);
-                 adaptive: converged, max_retries, norm_converged, rank_deficient,
+                 BK's terminal state (rank_deficient, saturated);
+                 adaptive: converged, max_retries, rank_deficient,
                  under_delivered, saturated;
                  failed in either mode when the call returned an error
 
@@ -100,7 +100,6 @@ static const char* kUsage =
 static const char* bk_reason_name(RandLAPACK::BKTermination r) {
     switch (r) {
         case RandLAPACK::BKTermination::max_iters_reached: return "running";
-        case RandLAPACK::BKTermination::norm_converged:    return "norm_converged";
         case RandLAPACK::BKTermination::rank_deficient:    return "rank_deficient";
         case RandLAPACK::BKTermination::saturated:         return "saturated";
     }
@@ -112,7 +111,6 @@ static const char* abrik_reason_name(RandLAPACK::ABRIKTermination r) {
         case RandLAPACK::ABRIKTermination::not_adaptive:    return "not_adaptive";
         case RandLAPACK::ABRIKTermination::converged:       return "converged";
         case RandLAPACK::ABRIKTermination::max_retries:     return "max_retries";
-        case RandLAPACK::ABRIKTermination::norm_converged:  return "norm_converged";
         case RandLAPACK::ABRIKTermination::rank_deficient:  return "rank_deficient";
         case RandLAPACK::ABRIKTermination::under_delivered: return "under_delivered";
         case RandLAPACK::ABRIKTermination::saturated:       return "saturated";

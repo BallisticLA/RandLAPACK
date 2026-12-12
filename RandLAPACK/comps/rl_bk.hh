@@ -87,8 +87,7 @@ struct BKSubroutines {
 
 /// Reason BK terminated its main loop.
 enum class BKTermination {
-    max_iters_reached, ///< Reached max_krylov_iters without convergence (resumable).
-    norm_converged,    ///< norm_R exceeded threshold (A's spectral content exhausted).
+    max_iters_reached, ///< Reached max_krylov_iters (resumable).
     rank_deficient,    ///< A dead block with refilling off or exhausted (or a failed CQRRT).
     saturated          ///< The basis has as many columns as the ambient dimension allows,
                        ///< including a dead block with refilling on but no room to refill.
@@ -102,11 +101,10 @@ class BK {
 
         bool verbose;
         bool timing;
-        T tol;
+        T tol;  ///< Passed to CQRRT when selected for the block QR.
         int num_krylov_iters;
         int max_krylov_iters;
         std::vector<long> times;
-        T norm_R_end;
         BKTermination termination_reason;
         /// Relative threshold for the numerical-rank criterion: the trailing block is
         /// judged against tau*||A||_F. This criterion does not provide the conditioning
@@ -162,11 +160,7 @@ class BK {
             timing = time_subroutines;
             tol = ep;
             max_krylov_iters = INT_MAX;
-            // These three are outputs, but they were left uninitialized, so reading a
-            // termination reason before the first call() was undefined behaviour, and
-            // reading it is exactly what a test asserting on termination does.
             num_krylov_iters = 0;
-            norm_R_end = 0;
             termination_reason = BKTermination::max_iters_reached;
             tau = 0;                 // 0 => derive n*eps inside call_impl
             final_block_width = 0;
@@ -356,8 +350,6 @@ class BK {
                 steady_clock::time_point r_cpy_t_stop;
                 steady_clock::time_point s_cpy_t_start;
                 steady_clock::time_point s_cpy_t_stop;
-                steady_clock::time_point norm_t_start;
-                steady_clock::time_point norm_t_stop;
                 steady_clock::time_point bk_total_t_start;
                 steady_clock::time_point bk_total_t_stop;
 
@@ -370,7 +362,6 @@ class BK {
                 long sketching_t_dur   = 0;
                 long r_cpy_t_dur       = 0;
                 long s_cpy_t_dur       = 0;
-                long norm_t_dur        = 0;
                 long bk_total_t_dur    = 0;
 
                 if(this -> timing)
@@ -417,7 +408,6 @@ class BK {
                 int64_t pending_refills;
                 // Allocated column counts, tracked apart from the accepted counts.
                 int64_t alloc_X_cols, alloc_Y_cols;
-                T norm_R;
                 T* Y_i;
                 T* X_i;
                 T* R_i;
@@ -451,7 +441,6 @@ class BK {
                     pending_refills = 0; this->refills_exhausted = false;
                     this->refilled_blocks = 0; this->narrowed_blocks = 0;
                     end_rows = 0; end_cols = 0;
-                    norm_R = 0;
 
                     if (prealloc) {
                         // Allocate to maximum size upfront, no realloc needed in loop.
@@ -493,7 +482,6 @@ class BK {
                     // instead removes that hazard rather than fencing it off, and the pointers
                     // need no reconstruction at all because every branch derives its own.
                     iter         = this->num_krylov_iters;
-                    norm_R       = this->norm_R_end;
                     x_cols       = this->saved_x_cols;
                     y_cols       = this->saved_y_cols;
                     w_last       = this->saved_w_last;
@@ -610,33 +598,13 @@ class BK {
                     }
                 };
 
-                // Termination criteria (both checked inside the main loop below).
-                //
-                // 1. Frobenius-content convergence: stop once norm_R = ||R||_F exceeds
-                //    threshold = sqrt(1 - tol^2) * ||M||_F. R is the coordinate representation
-                //    X'MY of M in the accumulated Krylov bases, and hat(M) = X (X'MY) Y' is the
-                //    two-sided orthogonal projection of M onto those bases. Since X, Y have
-                //    orthonormal columns, ||R||_F = ||hat(M)||_F, and the projection residual is
-                //    Frobenius-orthogonal to hat(M), so ||M||_F^2 = ||hat(M)||_F^2 + ||M - hat(M)||_F^2.
-                //    Hence norm_R > sqrt(1 - tol^2)||M||_F is equivalent to the relative bound
-                //    ||M - hat(M)||_F <= tol * ||M||_F, obtained without any SVD. norm_R is
-                //    recomputed only on odd iterations (where R is the current triangular factor).
-                //    Exact in exact arithmetic; holds to working precision while both bases stay
-                //    orthonormal. The second projection, after each block's QR, removes the
-                //    leftover that the QR magnifies in a kept column with little new direction.
-                // 2. Rank deficiency: stop if the numerical-rank criterion retains no
-                //    columns of the new block and no refill can take their place. A positive
-                //    reduced width narrows the next block instead. See the per-branch checks.
-                // The bounded loop also stops at max_krylov_iters (termination_reason set per case;
-                // the ABRIK driver only resumes when that was the reason).
+                // Scale both the block rank test and the test of refill images by ||A||_F.
                 T norm_A = A.fro_nrm();
                 // tau = 0 selects the heuristic default n*eps. This default does not
                 // establish a conditioning guarantee; callers can set tau explicitly.
                 const T tau_eff = (this->tau > 0) ? this->tau
                                                   : (T)n * std::numeric_limits<T>::epsilon();
                 this->final_block_width = k;
-                T sq_tol = std::pow(this->tol, 2);
-                T threshold =  std::sqrt(1 - sq_tol) * norm_A;
 
                 // Creating the CQRRT object in case it is to be used for explicit QR.
                 std::optional<RandLAPACK::CQRRT<T, RNG>> CQRRT;
@@ -1076,17 +1044,6 @@ class BK {
                             // by the fill after realloc. A failed call still leaves a partial
                             // factor there (CQRRT writes into S_ii before its checks), and the
                             // rank test below would then refill, so the status must decide.
-                            //
-                            // DEFENSIVE, not a fix for observed behaviour. A sweep of exact
-                            // ranks 11 to 32 at block size 10 under cqrrt never produced a
-                            // zero-width even-side block: non-multiples of the block size
-                            // stop with final_block_width = r mod 10 in [1,9], and
-                            // multiples stop one iteration earlier via norm_converged. See
-                            // TestBK.BK_even_terminal_band_identity_cqrrt. The check earns
-                            // its place because relying on the probe means relying on the
-                            // buffer happening to be zeroed, and because once a narrowed
-                            // block continues instead of terminating, a fully dead even-side
-                            // block becomes reachable.
                             int cq_status_ev = CQRRT -> call(m, w, X_i, m, S_ii, n + k, d_factor, state);
                             if (cq_status_ev != 0) {
                                 end_on_failed_qr(y_cols);
@@ -1218,63 +1175,13 @@ class BK {
                         // branch, where the growth is timed as allocation.
                     }
 
-                    if(this -> timing)
-                        norm_t_start = steady_clock::now();
-
-                    // This is only changed on odd iters.
-                    //
-                    // Uplo::Lower, not Upper. R is written by
-                    // util::transposition(0, w, Y_i, n, R_ii, n, /*copy_upper_triangle=*/1),
-                    // which sets AT(i,j) = A(j,i) for j <= i, so the stored buffer is LOWER
-                    // triangular; the second projection's trmm multiplies its kept columns from
-                    // the right by F', the transpose of an upper triangular factor, which keeps
-                    // it lower. Asking lantr for the upper triangle returned the diagonal and the
-                    // exact zeros above it, making norm_R equal ||diag(R)||_F, a severe undercount
-                    // against threshold = sqrt(1 - tol^2) * ||A||_F. The consequence was that
-                    // norm_converged almost never fired and rank_deficient silently absorbed
-                    // terminations belonging to this criterion: before this fix
-                    // ABRIK_adaptive_norm_converged itself terminated as rank_deficient.
-                    //
-                    // Trapezoidal, not square. x_cols >= y_cols always, and after a narrowing
-                    // the two differ, so a square y_cols by y_cols window would silently drop
-                    // the R_i rows belonging to the last accepted X block. Legal because every
-                    // written entry is on or below the diagonal: R_ii starts at row
-                    // x_cols - w >= y_cols, which is its own column offset, and is itself
-                    // lower triangular. Identical to the old square call whenever nothing has
-                    // narrowed.
-                    if (iter % 2 != 0)
-                        norm_R = lapack::lantr(Norm::Fro, Uplo::Lower, Diag::NonUnit, x_cols, y_cols, R, n);
-
                     if(this -> timing) {
-                        norm_t_stop       = steady_clock::now();
-                        norm_t_dur        += duration_cast<microseconds>(norm_t_stop - norm_t_start).count();
                         main_loop_t_stop  = steady_clock::now();
                         main_loop_t_dur   += duration_cast<microseconds>(main_loop_t_stop - main_loop_t_start).count();
                     }
 
                     // Report terminal conditions before an exhausted budget so callers
                     // cannot resume an already finished factorization.
-                    // Frobenius-content convergence (criterion 1 above): ||R||_F exceeding
-                    // sqrt(1 - tol^2)||M||_F means ||M - hat(M)||_F <= tol * ||M||_F.
-                    //
-                    // This check must come BEFORE ++iter. At every exit `iter` is the number
-                    // of the last iteration attempted, which num_krylov_iters reports and
-                    // final_iter_is_odd reads to pick the band: this exit and the saturation
-                    // and max_iters_reached exits below break before the increment, and the
-                    // in-branch breaks above (a dead block, a failed CQRRT) break inside
-                    // iteration iter, so that attempt counts; it has already written its
-                    // off-diagonal strip of the band (R_i or S_i). Breaking after the
-                    // increment once left iter one too high, so the former
-                    // end_cols = ((iter + 1) / 2) * k claimed a block that was never built and
-                    // gesdd read uninitialized columns of Y_od/X_ev. That was latent until
-                    // the Uplo fix above: with norm_R stuck at ||diag(R)|| this exit
-                    // essentially never fired, so the miscount was unreachable. Fixing the
-                    // norm alone turned six passing tests into residuals of order 1.
-                    if(norm_R > threshold) {
-                        this->termination_reason = BKTermination::norm_converged;
-                        break;
-                    }
-
                     // Saturation guard. The right basis lives in R^n, so it cannot exceed n
                     // columns; under fixed widths ((iter + 1) / 2) * k was the count already
                     // built, and another block needs k more. The last paragraph gives the form
@@ -1294,9 +1201,6 @@ class BK {
                     // is budgeted to exactly the saturation count (test_abrik.cc's
                     // test_ABRIK_general) and relied on it to stop. Making the guard explicit
                     // is what allows the rank criterion to be changed safely.
-                    //
-                    // Ordered after norm_converged so that genuinely exhausting the
-                    // Frobenius content still reports as such rather than as saturation.
                     //
                     // Only ODD iterations append to the right basis, so only they are
                     // constrained by n. An even iteration appends to the LEFT basis, which
@@ -1326,7 +1230,6 @@ class BK {
                 }
 
                 // Set output state
-                this->norm_R_end = norm_R;
                 this->num_krylov_iters = iter;
                 final_iter_is_odd = (iter % 2 != 0);
                 // end_rows and end_cols are read off the accepted-column counters, less the
@@ -1371,10 +1274,10 @@ class BK {
                     bk_total_t_stop = steady_clock::now();
                     bk_total_t_dur  = duration_cast<microseconds>(bk_total_t_stop - bk_total_t_start).count();
 
-                    this -> times.resize(10);
+                    // Preserve the timing layout. The former R norm slot is always zero.
                     this -> times = {allocation_t_dur, ungqr_t_dur, reorth_t_dur, qr_t_dur,
                                      gemm_A_t_dur, main_loop_t_dur, sketching_t_dur,
-                                     r_cpy_t_dur, s_cpy_t_dur, norm_t_dur};
+                                     r_cpy_t_dur, s_cpy_t_dur, 0};
                 }
                 return 0;
             }
