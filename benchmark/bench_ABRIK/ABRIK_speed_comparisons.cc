@@ -33,7 +33,7 @@ Output CSV (long format, one data point per row):
                    Spectra: its Lanczos iteration, forming the singular vectors excluded;
                    RSVD, GESDD: wall clock of that one call
   k_res          = triplets the residual covers, min(target_rank, triplets available)
-  status         = ABRIK: why BK stopped at the checkpoint (budget, norm_converged,
+  status         = ABRIK: why BK stopped at the checkpoint (budget,
                    rank_deficient, saturated); RSVD and GESDD: done or failed; Spectra: done
 
 Usage:
@@ -133,7 +133,6 @@ struct CountingLinOp {
 static const char* bk_reason_name(RandLAPACK::BKTermination r) {
     switch (r) {
         case RandLAPACK::BKTermination::max_iters_reached: return "budget";
-        case RandLAPACK::BKTermination::norm_converged:    return "norm_converged";
         case RandLAPACK::BKTermination::rank_deficient:    return "rank_deficient";
         case RandLAPACK::BKTermination::saturated:         return "saturated";
     }

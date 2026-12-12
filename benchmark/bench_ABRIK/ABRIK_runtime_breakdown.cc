@@ -10,7 +10,7 @@ Output CSV: '#' metadata lines, the column header, then one row per
   main_loop_t, sketching_t, r_cpy_t, s_cpy_t, norm_t, t_rest, total_t
 in microseconds, the thirteen timing slots of ABRIK::times. num_matmuls is the budget
 handed to ABRIK (max_krylov_iters); BK applies the operator once more than that for the
-initial block, and can stop earlier on its own criteria.
+initial block, and can stop earlier on its own criteria. The norm_t column is retained as zero.
 
 Usage:
   ABRIK_runtime_breakdown <precision> <output_dir> <input_file> <num_runs>
