@@ -44,13 +44,20 @@ and against GESDD's triplet:
             Near convergence both terms are small, so there is no difference of two O(1)
             numbers; forming (s_gesdd_i - u_i' A v_i) / s_gesdd_i directly would restore the
             sqrt(eps) floor of sval_pyth. c, s and s w come from the QR that svec_diff uses;
-            z' A w is one matvec.
+            z' A w is one matvec. The two terms are still subtracted, and each is of order
+            svec_diff^2, so the rounding error of rq_diff is about eps svec_diff^2. That is
+            harmless when the vectors have converged. It matters when ABRIK's vectors are
+            rotated among GESDD's vectors for a cluster of singular values near s_gesdd_i:
+            then svec_diff is O(1) however accurate rho_i is, the two terms nearly cancel,
+            and rq_diff carries an absolute error of about eps.
   sval_rq   sqrt(|rq_diff (2 - rq_diff)|) = sqrt(|s_gesdd_i^2 - rho_i^2|) / s_gesdd_i: sval_pyth
             with rho_i from this identity in place of s_abrik_i. Its floor is of order
-            res_err_gesdd, below svec_diff's, not sqrt(eps). It measures the Rayleigh quotient
-            of the computed vectors, not s_abrik_i itself; rq_gap is the difference. rq_diff
-            near 2 flags ABRIK vectors aligned with (u_gesdd_i, -v_gesdd_i), rho_i near
-            -s_gesdd_i, which sval_rq hides.
+            res_err_gesdd, below svec_diff's, not sqrt(eps), plus about sqrt(eps) svec_diff
+            from the rounding of rq_diff: the sqrt(eps) floor returns only for a triplet in
+            a cluster whose vectors GESDD and ABRIK resolve differently. It measures the
+            Rayleigh quotient of the computed vectors, not s_abrik_i itself; rq_gap is the
+            difference. rq_diff near 2 flags ABRIK vectors aligned with (u_gesdd_i,
+            -v_gesdd_i), rho_i near -s_gesdd_i, which sval_rq hides.
   rq_gap    |u_i' A v_i / (||u_i|| ||v_i||) - s_abrik_i| / s_abrik_i, the Rayleigh quotient
             formed directly. s_abrik_i equals it in exact arithmetic, up to the parts BK's rank
             test drops, so when the rank test rejected no column (no block narrowed or refilled)
@@ -67,7 +74,7 @@ Usage:
   precision   = double | float
   input_matrix_path = .bin, whitespace-delimited text, or a dense-array .mtx; sparse
                 input is rejected because GESDD needs the dense matrix
-  m, n        = expected dimensions, checked against the file
+  m, n        = expected dimensions, each at least 2, checked against the file
   b_sz        = Krylov block size
   num_matmuls = Krylov iteration budget (max_krylov_iters). The matvec count in the header
                 is b_sz * num_matmuls, the initial block A*Omega not counted.
@@ -134,11 +141,13 @@ static T per_triplet_residuals(const T* A, int64_t m, int64_t n, const T* u, con
 }
 
 // Householder QR of [x, xh], x a unit reference: xh / ||xh|| = c x + s w, w unit and orthogonal
-// to x, s >= 0. Writes c, s and s w (into sw); returns |R(2,2)|, the sine for a unit xh.
-// work_buf holds 2*len entries, tau_buf two; both are overwritten.
+// to x, s >= 0. Writes c, s and the orthogonal part s w (into perp, len entries); returns
+// |R(2,2)|, the sine for a unit xh. Requires len >= 2: a vector of length one has no
+// orthogonal part and the factorization no R(2,2). work_buf holds 2*len entries, tau_buf
+// two; both are overwritten.
 template <typename T>
 static T split_via_qr(const T* x, const T* xh, int64_t len, T* work_buf, T* tau_buf,
-                      T& c, T& s, T* sw) {
+                      T& c, T& s, T* perp) {
     blas::copy(len, x,  1, &work_buf[0],   1);
     blas::copy(len, xh, 1, &work_buf[len], 1);
     lapack::geqrf(len, 2, work_buf, len, tau_buf);
@@ -150,8 +159,8 @@ static T split_via_qr(const T* x, const T* xh, int64_t len, T* work_buf, T* tau_
     c = (r11 < 0 ? -r12 : r12) / nrm;
     s = std::abs(r22) / nrm;
     lapack::orgqr(len, 2, 2, work_buf, len, tau_buf);
-    blas::copy(len, &work_buf[len], 1, sw, 1);
-    blas::scal(len, r22 / nrm, sw, 1);
+    blas::copy(len, &work_buf[len], 1, perp, 1);
+    blas::scal(len, r22 / nrm, perp, 1);
     return std::abs(r22);
 }
 
@@ -170,7 +179,12 @@ static int run_analysis(int argc, char* argv[]) {
         std::cerr << "Error: need num_runs >= 1, b_sz >= 1 and 1 <= num_matmuls <= " << INT_MAX << "\n";
         return 2;
     }
-    T tol = std::pow(std::numeric_limits<T>::epsilon(), (T) 0.85);
+    // split_via_qr needs vectors of length at least two on both sides.
+    if (m_expected < 2 || n_expected < 2) {
+        std::cerr << "Error: need m >= 2 and n >= 2\n";
+        return 2;
+    }
+    T tol =std::pow(std::numeric_limits<T>::epsilon(), (T) 0.85);
 
     auto mat = BenchIO::load_matrix<T>(input_path);
     if (mat.is_sparse) {
@@ -209,7 +223,7 @@ static int run_analysis(int argc, char* argv[]) {
          << "# sval_diff = |s_abrik - s_gesdd| / s_gesdd; svec_diff = sqrt((sin^2 u-angle + sin^2 v-angle) / 2), sines via Householder QR\n"
          << "# sval_pyth = sqrt(|s_gesdd^2 - s_abrik^2|) / s_gesdd (singular-value error on the residual's scale; floor about sqrt(2 eps s_1 / s_i))\n"
          << "# rq_diff = 1 - rho / s_gesdd (signed), rho = u'Av of the unit-scaled ABRIK vectors, with the GESDD triplet (u, v, s_gesdd) taken as exact, formed from small terms of the svec_diff QR\n"
-         << "# sval_rq = sqrt(|rq_diff (2 - rq_diff)|) (sval_pyth with rho for s_abrik; no sqrt(eps) floor); rq_gap = |u'Av / (||u|| ||v||) - s_abrik| / s_abrik\n"
+         << "# sval_rq = sqrt(|rq_diff (2 - rq_diff)|) (sval_pyth with rho for s_abrik; floor about sqrt(eps) * svec_diff, so below sqrt(eps) unless the vectors are rotated within a cluster); rq_gap = |u'Av / (||u|| ||v||) - s_abrik| / s_abrik\n"
          << "run, i, res_err_abrik, res_err_gesdd, sval_diff, svec_diff, "
             "res_sw_abrik, res_sw_gesdd, res_1s_abrik, res_1s_gesdd, s_abrik, s_gesdd, sval_pyth, "
             "rq_diff, sval_rq, rq_gap\n";
@@ -249,8 +263,8 @@ static int run_analysis(int argc, char* argv[]) {
     T* scratch_n = new T[n];
     T* qr_buf_u  = new T[2 * m];
     T* qr_buf_v  = new T[2 * n];
-    T* sw_u      = new T[m];
-    T* sw_v      = new T[n];
+    T* perp_u    = new T[m];
+    T* perp_v    = new T[n];
     T  tau_u[2], tau_v[2];
 
     for (int run = 0; run < num_runs; ++run) {
@@ -290,13 +304,13 @@ static int run_analysis(int argc, char* argv[]) {
             T sval_diff = std::abs(S_a[i] - S_g[i]) / S_g[i];
             T sval_pyth = std::sqrt(sval_diff * (1 + S_a[i] / S_g[i]));
             T c_u, s_u, c_v, s_v;
-            T sin_u = split_via_qr(u_g, u_a, m, qr_buf_u, tau_u, c_u, s_u, sw_u);
-            T sin_v = split_via_qr(v_g, v_a, n, qr_buf_v, tau_v, c_v, s_v, sw_v);
+            T sin_u = split_via_qr(u_g, u_a, m, qr_buf_u, tau_u, c_u, s_u, perp_u);
+            T sin_v = split_via_qr(v_g, v_a, n, qr_buf_v, tau_v, c_v, s_v, perp_v);
             T svec_diff = std::sqrt((sin_u * sin_u + sin_v * sin_v) / 2);
 
             // rho = s_gesdd c_u c_v + (s_u z)' A (s_v w); see rq_diff in the header comment.
-            blas::gemv(Layout::ColMajor, Op::NoTrans, m, n, (T) 1, A, m, sw_v, 1, (T) 0, scratch_m, 1);
-            T cross = blas::dot(m, sw_u, 1, scratch_m, 1);
+            blas::gemv(Layout::ColMajor, Op::NoTrans, m, n, (T) 1, A, m, perp_v, 1, (T) 0, scratch_m, 1);
+            T cross = blas::dot(m, perp_u, 1, scratch_m, 1);
             T cc = c_u * c_v;
             T one_minus_cc = (cc <= 0) ? 1 - cc
                 : s_v * s_v / (1 + std::abs(c_v)) + std::abs(c_v) * (s_u * s_u / (1 + std::abs(c_u)));
@@ -336,8 +350,8 @@ static int run_analysis(int argc, char* argv[]) {
     delete[] scratch_n;
     delete[] qr_buf_u;
     delete[] qr_buf_v;
-    delete[] sw_u;
-    delete[] sw_v;
+    delete[] perp_u;
+    delete[] perp_v;
     return file.fail() ? 1 : 0;
 }
 
