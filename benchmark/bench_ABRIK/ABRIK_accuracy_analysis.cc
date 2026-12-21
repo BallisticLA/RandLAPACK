@@ -44,20 +44,20 @@ and against GESDD's triplet:
             Near convergence both terms are small, so there is no difference of two O(1)
             numbers; forming (s_gesdd_i - u_i' A v_i) / s_gesdd_i directly would restore the
             sqrt(eps) floor of sval_pyth. c, s and s w come from the QR that svec_diff uses;
-            z' A w is one matvec. The two terms are still subtracted, and each is of order
-            svec_diff^2, so the rounding error of rq_diff is about eps svec_diff^2. That is
-            harmless when the vectors have converged. It matters when ABRIK's vectors are
-            rotated among GESDD's vectors for a cluster of singular values near s_gesdd_i:
-            then svec_diff is O(1) however accurate rho_i is, the two terms nearly cancel,
-            and rq_diff carries an absolute error of about eps.
+            z' A w is one matvec. The two terms are still subtracted, so rounding leaves
+            rq_diff an absolute error of at most about eps (res_err_abrik + (s_1 / s_i)
+            svec_diff^2). That is harmless when the vectors have converged. It matters when
+            ABRIK's vectors are rotated among GESDD's vectors for a cluster of singular
+            values near s_gesdd_i: then svec_diff is O(1) however accurate rho_i is, the two
+            terms nearly cancel, and rq_diff carries an absolute error of about eps s_1 / s_i.
   sval_rq   sqrt(|rq_diff (2 - rq_diff)|) = sqrt(|s_gesdd_i^2 - rho_i^2|) / s_gesdd_i: sval_pyth
             with rho_i from this identity in place of s_abrik_i. Its floor is of order
-            res_err_gesdd, below svec_diff's, not sqrt(eps), plus about sqrt(eps) svec_diff
-            from the rounding of rq_diff: the sqrt(eps) floor returns only for a triplet in
-            a cluster whose vectors GESDD and ABRIK resolve differently. It measures the
-            Rayleigh quotient of the computed vectors, not s_abrik_i itself; rq_gap is the
-            difference. rq_diff near 2 flags ABRIK vectors aligned with (u_gesdd_i,
-            -v_gesdd_i), rho_i near -s_gesdd_i, which sval_rq hides.
+            res_err_gesdd, below svec_diff's, not sqrt(eps), plus about sqrt(eps s_1 / s_i)
+            svec_diff from the rounding of rq_diff: the sqrt(eps) floor returns only for a
+            triplet in a cluster whose vectors GESDD and ABRIK resolve differently. It
+            measures the Rayleigh quotient of the computed vectors, not s_abrik_i itself;
+            rq_gap is the difference. rq_diff near 2 flags ABRIK vectors aligned with
+            (u_gesdd_i, -v_gesdd_i), rho_i near -s_gesdd_i, which sval_rq hides.
   rq_gap    |u_i' A v_i / (||u_i|| ||v_i||) - s_abrik_i| / s_abrik_i, the Rayleigh quotient
             formed directly. s_abrik_i equals it in exact arithmetic, up to the parts BK's rank
             test drops, so when the rank test rejected no column (no block narrowed or refilled)
@@ -184,7 +184,7 @@ static int run_analysis(int argc, char* argv[]) {
         std::cerr << "Error: need m >= 2 and n >= 2\n";
         return 2;
     }
-    T tol =std::pow(std::numeric_limits<T>::epsilon(), (T) 0.85);
+    T tol = std::pow(std::numeric_limits<T>::epsilon(), (T) 0.85);
 
     auto mat = BenchIO::load_matrix<T>(input_path);
     if (mat.is_sparse) {
@@ -223,7 +223,7 @@ static int run_analysis(int argc, char* argv[]) {
          << "# sval_diff = |s_abrik - s_gesdd| / s_gesdd; svec_diff = sqrt((sin^2 u-angle + sin^2 v-angle) / 2), sines via Householder QR\n"
          << "# sval_pyth = sqrt(|s_gesdd^2 - s_abrik^2|) / s_gesdd (singular-value error on the residual's scale; floor about sqrt(2 eps s_1 / s_i))\n"
          << "# rq_diff = 1 - rho / s_gesdd (signed), rho = u'Av of the unit-scaled ABRIK vectors, with the GESDD triplet (u, v, s_gesdd) taken as exact, formed from small terms of the svec_diff QR\n"
-         << "# sval_rq = sqrt(|rq_diff (2 - rq_diff)|) (sval_pyth with rho for s_abrik; floor about sqrt(eps) * svec_diff, so below sqrt(eps) unless the vectors are rotated within a cluster); rq_gap = |u'Av / (||u|| ||v||) - s_abrik| / s_abrik\n"
+         << "# sval_rq = sqrt(|rq_diff (2 - rq_diff)|) (sval_pyth with rho for s_abrik; floor about sqrt(eps s_1 / s_i) * svec_diff, so below sval_pyth's unless the vectors are rotated within a cluster); rq_gap = |u'Av / (||u|| ||v||) - s_abrik| / s_abrik\n"
          << "run, i, res_err_abrik, res_err_gesdd, sval_diff, svec_diff, "
             "res_sw_abrik, res_sw_gesdd, res_1s_abrik, res_1s_gesdd, s_abrik, s_gesdd, sval_pyth, "
             "rq_diff, sval_rq, rq_gap\n";
