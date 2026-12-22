@@ -45,9 +45,10 @@ namespace RandLAPACK::linops {
 /// configurations are not directly supported by spgemm.
 /// The operator keeps its matrix's index base. Its products reject a one-based matrix,
 /// as RandBLAS's sparse-dense products do, except that the sketch with a sparse S
-/// densifies a one-based COO matrix. Only the sparse-dense products (and the sketch
-/// with a dense S, which uses them) read a COO operator as the leading window of a
-/// larger matrix; the others need the operator's dimensions.
+/// densifies a one-based COO matrix and materialize_cols copies one. Only the
+/// sparse-dense products (and the sketch with a dense S, which uses them) and
+/// materialize_cols read a COO operator as the leading window of a larger matrix;
+/// the others need the operator's dimensions.
 template <RandBLAS::sparse_data::SparseMatrix SpMat>
 struct SparseLinOp {
     using T = typename SpMat::scalar_t;
@@ -446,7 +447,8 @@ public:
     /// (ldb >= n_rows) with no product (see HasMaterializeCols): those columns are zeroed, then
     /// every stored entry in range is added, so duplicates are summed. Rows n_rows..ldb-1 of buf
     /// are not written. Like the sparse-dense products, a COO operator reads the leading
-    /// n_rows x n_cols window of a larger matrix, and a one-based matrix is rejected.
+    /// n_rows x n_cols window of a larger matrix. A one-based COO matrix is read, as
+    /// sparse_to_dense reads it; a one-based CSR or CSC matrix is rejected.
     void materialize_cols(int64_t col_start, int64_t col_count, T* buf, int64_t ldb) const {
         using CSR = RandBLAS::sparse_data::CSRMatrix<T, sint_t>;
         using CSC = RandBLAS::sparse_data::CSCMatrix<T, sint_t>;
@@ -464,9 +466,9 @@ public:
             << "SparseLinOp::materialize_cols: the operator is " << n_rows << " x " << n_cols
             << " but its matrix is " << A_sp.n_rows << " x " << A_sp.n_cols
             << (is_coo ? " (a COO matrix may be larger)" : "");
-        randlapack_require(A_sp.index_base == RandBLAS::sparse_data::IndexBase::Zero)
-            << "SparseLinOp::materialize_cols: the matrix is one-based; RandBLAS's sparse products"
-            << " take zero-based matrices only";
+        randlapack_require(is_coo || A_sp.index_base == RandBLAS::sparse_data::IndexBase::Zero)
+            << "SparseLinOp::materialize_cols: a one-based (IndexBase::One) CSR or CSC matrix is"
+            << " not supported; RandBLAS reads those zero-based only";
         if (col_count == 0 || n_rows == 0) return;   // nothing to write
 
         // Each output entry is written by one thread, which adds its duplicates in storage
@@ -511,9 +513,11 @@ public:
                     if (j >= 0 && j < col_count) buf[i + j * ldb] += A_sp.vals[ell];
                 }
         } else if constexpr (is_coo) {
+            const int64_t base = (A_sp.index_base == RandBLAS::sparse_data::IndexBase::One) ? 1 : 0;
             for (int64_t ell = 0; ell < A_sp.nnz; ++ell) {   // serial: entries in any order
-                const int64_t i = A_sp.rows[ell], j = (int64_t)A_sp.cols[ell] - col_start;
-                if (i < n_rows && j >= 0 && j < col_count) buf[i + j * ldb] += A_sp.vals[ell];
+                const int64_t i = (int64_t)A_sp.rows[ell] - base;
+                const int64_t j = (int64_t)A_sp.cols[ell] - base - col_start;
+                if (i >= 0 && i < n_rows && j >= 0 && j < col_count) buf[i + j * ldb] += A_sp.vals[ell];
             }
         } else {
             static_assert(!std::is_same_v<SpMat, SpMat>,

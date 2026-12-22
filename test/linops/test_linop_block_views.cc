@@ -1493,7 +1493,7 @@ void expect_index_base_error(F&& call) {
 // products for a one-based operator. A one-based input is densified through sparse_to_dense,
 // also under MKL, by the sketch with a sparse S and by the sparse-sparse products for B_sp, so a
 // one-based COO matrix works there and a one-based CSR or CSC one throws. materialize copies
-// through materialize_cols, which rejects a one-based matrix in every format.
+// through materialize_cols, which does the same.
 TEST(TestSparseLinOpIndexBase, one_based_matrices_work_or_throw) {
     using SpCSR = RandLAPACK::linops::SparseLinOp<CSRMatrix<double>>;
     using SpCSC = RandLAPACK::linops::SparseLinOp<CSCMatrix<double>>;
@@ -1567,10 +1567,15 @@ TEST(TestSparseLinOpIndexBase, one_based_matrices_work_or_throw) {
     expect_index_base_error([&] {
         op1_csr(Side::Right, Layout::ColMajor, Op::NoTrans, Op::NoTrans, nB, n, m, 1.0, R0, 0.0, BA1.data(), nB); });
 
-    // materialize, with ldb == m and with a padded ldb.
-    vector<double> D1(m * n), Dp((m + 2) * n);
-    expect_index_base_error([&] { RandLAPACK::materialize(op1_coo, m, n, D1.data(), m); });
-    expect_index_base_error([&] { RandLAPACK::materialize(op1_coo, m, n, Dp.data(), m + 2); });
+    // materialize, with ldb == m and with a padded ldb: a one-based COO matrix is read through
+    // materialize_cols; a one-based CSR or CSC one throws.
+    vector<double> D1(m * n), D0(m * n), Dp((m + 2) * n);
+    RandLAPACK::materialize(op1_coo, m, n, D1.data(), m);
+    RandLAPACK::materialize(op0_coo, m, n, D0.data(), m);
+    for (int64_t k = 0; k < m * n; ++k) ASSERT_EQ(D1[k], D0[k]) << k;
+    RandLAPACK::materialize(op1_coo, m, n, Dp.data(), m + 2);
+    for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i < m; ++i) ASSERT_EQ(Dp[i + j * (m + 2)], D0[i + j * m]) << i << "," << j;
     expect_index_base_error([&] { RandLAPACK::materialize(op1_csr, m, n, D1.data(), m); });
     expect_index_base_error([&] { RandLAPACK::materialize(op1_csc, m, n, D1.data(), m); });
     expect_index_base_error([&] { RandLAPACK::materialize(op1_csr, m, n, Dp.data(), m + 2); });
@@ -1783,14 +1788,15 @@ TEST(TestSparseMaterializeCols, formats_duplicates_and_unsorted_indices_float) {
     check_sparse_materialize_cols_formats<float>();
 }
 
-// materialize_cols, and so materialize, reject a one-based matrix, as RandBLAS's sparse products
-// do. Only the base is marked: the check comes before any index is read.
-TEST(TestSparseMaterializeCols, one_based_matrix_is_rejected) {
+// materialize_cols, and so materialize, reject a one-based CSR or CSC matrix, which RandBLAS reads
+// zero-based only (only the base is marked: the check comes before any index is read), and read a
+// one-based COO matrix as sparse_to_dense does.
+TEST(TestSparseMaterializeCols, one_based_matrix) {
     SparseForms<double> f(7, 6, kSpEntries);
     auto A_csr = f.csr();
     auto A_csc = f.csc();
     auto A_coo = f.coo();
-    A_csr.index_base = A_csc.index_base = A_coo.index_base = IndexBase::One;
+    A_csr.index_base = A_csc.index_base = IndexBase::One;
     SpLinOp<CSRMatrix<double>> op_csr(f.m, f.n, A_csr);
     SpLinOp<CSCMatrix<double>> op_csc(f.m, f.n, A_csc);
     SpLinOp<COOMatrix<double>> op_coo(f.m, f.n, A_coo);
@@ -1802,8 +1808,18 @@ TEST(TestSparseMaterializeCols, one_based_matrix_is_rejected) {
     };
     check(op_csr);
     check(op_csc);
-    check(op_coo);
     for (double v : buf) ASSERT_EQ(v, -42.0);
+
+    // The same COO entries with every index raised by one give the same columns.
+    for (int64_t ell = 0; ell < op_coo.A_sp.nnz; ++ell) {
+        op_coo.A_sp.rows[ell] += 1;
+        op_coo.A_sp.cols[ell] += 1;
+    }
+    op_coo.A_sp.index_base = IndexBase::One;
+    check_sparse_materialize_cols<double>(op_coo, f.dense, f.m, f.n);
+    vector<double> full(f.m * f.n, -42.0);
+    RandLAPACK::materialize(op_coo, f.m, f.n, full.data(), f.m);
+    for (int64_t k = 0; k < f.m * f.n; ++k) ASSERT_EQ(full[k], f.dense[k]) << "at " << k;
 }
 
 // A COO operator smaller than its matrix reads the leading n_rows x n_cols window, as its
