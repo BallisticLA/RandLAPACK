@@ -70,7 +70,7 @@ option(RandLAPACK_EXTERNAL_RandBLAS
 # The submodule pin, recorded as a variable so configure-time checks also work
 # in tarball builds (no .git directory). Update alongside every submodule
 # bump; with a git checkout present, the cross-check below enforces that.
-set(RandLAPACK_RandBLAS_PIN "c8882c51c6c11e3e2c0c82a311d1de6cc08cb195")
+set(RandLAPACK_RandBLAS_PIN "f26c2217365c6f83790c6a9d4c5a951a278d2b25")
 
 find_package(Git QUIET)
 if (Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
