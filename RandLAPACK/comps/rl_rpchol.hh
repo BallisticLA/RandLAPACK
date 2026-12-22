@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rl_exceptions.hh"
+#include "rl_status.hh"
 #include "rl_lapackpp.hh"
 #include <blas.hh>
 #include <RandBLAS.hh>
@@ -57,7 +58,11 @@ int downdate_d_and_cdf(Layout layout, int64_t N, vector<int64_t> &indices, T* F_
     for (auto i : indices)
         d[i] = 0.0;
     cdf = d;
+    // Codes 1 and 2 are weights_to_cdf's errors for a diagonal summing to about zero and for a negative entry; any
+    // other error propagates.
     try {
+        if (RL_TEST_FAULT("rp_cholesky.cdf_error"))
+            throw RandBLAS::Error("unrecognized error");
         RandBLAS::weights_to_cdf(N, cdf.data());
     } catch(RandBLAS::Error &e) {
         std::string message{e.what()};
@@ -66,6 +71,7 @@ int downdate_d_and_cdf(Layout layout, int64_t N, vector<int64_t> &indices, T* F_
         } else if (message.find("val >= error_if_below") != std::string::npos) {
             return 2;
         }
+        throw;
     }
     return 0;
 }
