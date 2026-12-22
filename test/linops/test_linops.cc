@@ -470,3 +470,228 @@ TEST(TestSparseLinOp, rejects_a_sparse_sketch_larger_than_the_request) {
     EXPECT_EQ(C, vector<double>(12, sentinel)) << "right";
     EXPECT_LT(S_right.nnz, 0) << "the rejected sketch was sampled";
 }
+
+namespace {
+
+// Inputs of a SpectralPrecond of dimension n and rank k: random (not orthonormal) eigenvectors, which its apply does
+// not need, decreasing eigenvalues and the given regularization parameters.
+struct SpectralPrecondInputs {
+    int64_t n, k;
+    vector<double> V, eigvals, mus;
+    SpectralPrecondInputs(int64_t dim, int64_t rank, vector<double> regs)
+        : n(dim), k(rank), V(dim * rank), eigvals(rank), mus(regs) {
+        RandBLAS::fill_dense(DenseDist(n, k), V.data(), RNGState(11));
+        for (int64_t i = 0; i < k; ++i)
+            eigvals[i] = 4.0 / (double) (i + 1);
+    }
+    void prep(RandLAPACK::linops::SpectralPrecond<double> &P, int64_t num_rhs) { P.prep(V, eigvals, mus, num_rhs); }
+};
+
+// alpha * P * B + beta * C0, column by column, from P's V and D: column j sees V diag(D_j) V' + I. C0 is not read at
+// beta = 0. Returns a column-major s-column matrix with leading dimension ldc.
+vector<double> spectral_precond_reference(
+    const RandLAPACK::linops::SpectralPrecond<double> &P, int64_t s, double alpha, const double* B, int64_t ldb,
+    double beta, const double* C0, int64_t ldc
+) {
+    int64_t n = P.dim, k = P.dim_pre;
+    vector<double> C(ldc * s, 0.0);
+    for (int64_t j = 0; j < s; ++j) {
+        const double* D = P.D + ((P.num_ops == 1) ? 0 : j * k);
+        for (int64_t i = 0; i < n; ++i) {
+            double y = B[i + j * ldb];
+            for (int64_t l = 0; l < k; ++l) {
+                double w = 0.0;
+                for (int64_t r = 0; r < n; ++r)
+                    w += P.V[r + l * n] * B[r + j * ldb];
+                y += P.V[i + l * n] * D[l] * w;
+            }
+            C[i + j * ldc] = alpha * y + ((beta == 0.0) ? 0.0 : beta * C0[i + j * ldc]);
+        }
+    }
+    return C;
+}
+
+void expect_columns_near(int64_t n, int64_t s, const vector<double> &C, const vector<double> &C_ref, int64_t ldc) {
+    for (int64_t j = 0; j < s; ++j)
+        for (int64_t i = 0; i < n; ++i) {
+            double ref = C_ref[i + j * ldc];
+            ASSERT_TRUE(std::isfinite(C[i + j * ldc])) << "C(" << i << ", " << j << ")";
+            ASSERT_NEAR(C[i + j * ldc], ref, 1e-12 * (1.0 + std::abs(ref))) << "C(" << i << ", " << j << ")";
+        }
+}
+
+} // namespace
+
+// C := alpha * P * B + beta * C addresses C with ldc, not ldb, and at beta = 0 does not read C (NaN-filled here),
+// with alpha != 1, for one regularization parameter and for one per column. Padding rows of C are left alone.
+TEST(TestSpectralPrecond, apply_uses_ldc_and_does_not_read_C_at_beta_zero) {
+    int64_t n = 6, k = 2, s = 3;
+    const double alpha = 0.75, nan = std::numeric_limits<double>::quiet_NaN(), pad = -777.0;
+    for (const vector<double> &mus : {vector<double>{0.1}, vector<double>{0.1, 0.01, 1.0}}) {
+        for (auto [ldb, ldc] : {std::pair<int64_t, int64_t>{n + 2, n + 5}, std::pair<int64_t, int64_t>{n + 5, n + 2}}) {
+            for (double beta : {0.0, 0.25}) {
+                SCOPED_TRACE(::testing::Message() << mus.size() << " regularization parameter(s), ldb " << ldb
+                                                  << ", ldc " << ldc << ", beta " << beta);
+                SpectralPrecondInputs in(n, k, mus);
+                RandLAPACK::linops::SpectralPrecond<double> P(n);
+                in.prep(P, s);
+                vector<double> B(ldb * s, pad), C(ldc * s, pad);
+                for (int64_t j = 0; j < s; ++j) {
+                    for (int64_t i = 0; i < n; ++i) {
+                        B[i + j * ldb] = 1.0 + (double) ((3 * i + 5 * j) % 7);
+                        C[i + j * ldc] = (beta == 0.0) ? nan : 0.5 + (double) ((i + 2 * j) % 5);
+                    }
+                }
+                vector<double> C_ref = spectral_precond_reference(P, s, alpha, B.data(), ldb, beta, C.data(), ldc);
+                P(Layout::ColMajor, s, alpha, B.data(), ldb, beta, C.data(), ldc);
+                expect_columns_near(n, s, C, C_ref, ldc);
+                for (int64_t j = 0; j < s; ++j)
+                    for (int64_t i = n; i < ldc; ++i)
+                        EXPECT_EQ(C[i + j * ldc], pad) << "padding C(" << i << ", " << j << ")";
+            }
+        }
+    }
+}
+
+// A copy owns its own buffers and applies as the original does, also after the original changes; a move leaves the
+// source empty, and it can be prepared again; copies in a std::vector (copied in, moved as it grows) apply as the
+// original does. An unprepared preconditioner copies too.
+TEST(TestSpectralPrecond, copies_and_moves_apply_like_the_original) {
+    using RandLAPACK::linops::SpectralPrecond;
+    static_assert(std::is_copy_constructible_v<SpectralPrecond<double>>);
+    static_assert(std::is_nothrow_move_constructible_v<SpectralPrecond<double>>);
+    int64_t n = 8, k = 3, s = 2;
+    SpectralPrecondInputs in(n, k, {0.1});
+    SpectralPrecond<double> P(n);
+    in.prep(P, s);
+    vector<double> B(n * s);
+    for (int64_t i = 0; i < n * s; ++i)
+        B[i] = 1.0 + (double) ((3 * i) % 7);
+    auto apply = [&](SpectralPrecond<double> &Q) {
+        vector<double> C(n * s, std::numeric_limits<double>::quiet_NaN());
+        Q(Layout::ColMajor, s, 1.0, B.data(), n, 0.0, C.data(), n);
+        return C;
+    };
+    vector<double> C_ref = spectral_precond_reference(P, s, 1.0, B.data(), n, 0.0, nullptr, n);
+    expect_columns_near(n, s, apply(P), C_ref, n);
+
+    SpectralPrecond<double> Q(P);
+    EXPECT_NE(Q.V, P.V);
+    EXPECT_NE(Q.D, P.D);
+    EXPECT_NE(Q.W, P.W);
+    expect_columns_near(n, s, apply(Q), C_ref, n);
+    {
+        vector<SpectralPrecond<double>> copies;
+        for (int i = 0; i < 5; ++i)
+            copies.push_back(P);
+        for (auto &c : copies)
+            expect_columns_near(n, s, apply(c), C_ref, n);
+    }
+
+    SpectralPrecond<double> R(std::move(Q));
+    EXPECT_EQ(Q.V, nullptr);
+    EXPECT_EQ(Q.D, nullptr);
+    EXPECT_EQ(Q.W, nullptr);
+    expect_columns_near(n, s, apply(R), C_ref, n);
+    in.prep(Q, s);
+    expect_columns_near(n, s, apply(Q), C_ref, n);
+
+    SpectralPrecond<double> P_kept(P);
+    P.D[0] = 0.0;
+    expect_columns_near(n, s, apply(P_kept), C_ref, n);
+    expect_columns_near(n, s, apply(R), C_ref, n);
+
+    SpectralPrecond<double> E(n);
+    SpectralPrecond<double> E_copy(E);
+    EXPECT_EQ(E_copy.dim_pre, 0);
+    EXPECT_EQ(E_copy.V, nullptr);
+}
+
+// A copy owns its regs (copies used to share one array, which both freed) and applies as the original does, each
+// column with its own regularization, also after the original's regs change; a move takes the regs, and the
+// moved-from operator rejects an apply instead of reading them; copies in a std::vector apply as the original does.
+// The const members rule out assignment.
+TEST(TestRegExplicitSymLinOp, copies_and_moves_apply_like_the_original) {
+    using RandLAPACK::linops::RegExplicitSymLinOp;
+    static_assert(std::is_copy_constructible_v<RegExplicitSymLinOp<double>>);
+    static_assert(std::is_nothrow_move_constructible_v<RegExplicitSymLinOp<double>>);
+    static_assert(!std::is_copy_assignable_v<RegExplicitSymLinOp<double>>);
+    static_assert(!std::is_move_assignable_v<RegExplicitSymLinOp<double>>);
+    int64_t n = 5, s = 3;
+    vector<double> A(n * n), B(n * s), regs{0.5, 1.5, 2.5};
+    for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i < n; ++i)
+            A[i + j * n] = 1.0 + (double) ((i + j) % 4) + ((i == j) ? 3.0 : 0.0);  // symmetric
+    for (int64_t i = 0; i < n * s; ++i)
+        B[i] = -2.0 + (double) ((5 * i) % 9);
+    vector<double> C_ref(n * s, 0.0);
+    for (int64_t j = 0; j < s; ++j)
+        for (int64_t i = 0; i < n; ++i) {
+            double v = regs[j] * B[i + j * n];
+            for (int64_t l = 0; l < n; ++l)
+                v += A[i + l * n] * B[l + j * n];
+            C_ref[i + j * n] = v;
+        }
+    auto apply = [&](RegExplicitSymLinOp<double> &G) {
+        vector<double> C(n * s, 0.0);
+        G(Layout::ColMajor, s, 1.0, B.data(), n, 0.0, C.data(), n);
+        return C;
+    };
+
+    RegExplicitSymLinOp<double> G(n, A.data(), n, regs);
+    G.set_eval_includes_reg(true);
+    expect_columns_near(n, s, apply(G), C_ref, n);
+
+    RegExplicitSymLinOp<double> H(G);
+    EXPECT_NE(H.regs, G.regs);
+    EXPECT_EQ(H.num_ops, s);
+    EXPECT_TRUE(H._eval_includes_reg);
+    expect_columns_near(n, s, apply(H), C_ref, n);
+    {
+        vector<RegExplicitSymLinOp<double>> copies;
+        for (int i = 0; i < 5; ++i)
+            copies.push_back(G);
+        for (auto &c : copies)
+            expect_columns_near(n, s, apply(c), C_ref, n);
+    }
+
+    RegExplicitSymLinOp<double> M(std::move(H));
+    EXPECT_EQ(H.regs, nullptr);
+    expect_columns_near(n, s, apply(M), C_ref, n);
+    EXPECT_THROW(apply(H), RandLAPACK::Error);
+
+    RegExplicitSymLinOp<double> G_kept(G);
+    G.regs[0] = 100.0;
+    expect_columns_near(n, s, apply(G_kept), C_ref, n);
+}
+
+// fro_nrm reads the operator's layout: a row-major matrix, read before as column-major (wrong entries and padding,
+// or past the buffer for a wide matrix), has the norm of its column-major copy. Leading dimensions are padded.
+TEST(TestDenseLinOp, fro_nrm_honours_the_layout) {
+    const double pad = 1e3;
+    for (auto [rows, cols] : {std::pair<int64_t, int64_t>{5, 3}, std::pair<int64_t, int64_t>{3, 5}}) {
+        auto entry = [](int64_t i, int64_t j) { return 1.0 + (double) i + 10.0 * (double) j; };
+        double ref = 0.0;
+        for (int64_t j = 0; j < cols; ++j)
+            for (int64_t i = 0; i < rows; ++i)
+                ref += entry(i, j) * entry(i, j);
+        ref = std::sqrt(ref);
+
+        int64_t lda_col = rows + 2;
+        vector<double> A_col(lda_col * cols, pad);
+        for (int64_t j = 0; j < cols; ++j)
+            for (int64_t i = 0; i < rows; ++i)
+                A_col[i + j * lda_col] = entry(i, j);
+        RandLAPACK::linops::DenseLinOp<double> op_col(rows, cols, A_col.data(), lda_col, Layout::ColMajor);
+        EXPECT_NEAR(op_col.fro_nrm(), ref, 1e-13 * ref) << rows << " x " << cols << ", column-major";
+
+        for (int64_t lda : {cols, cols + 3}) {
+            vector<double> A_row(rows * lda, pad);
+            for (int64_t i = 0; i < rows; ++i)
+                for (int64_t j = 0; j < cols; ++j)
+                    A_row[j + i * lda] = entry(i, j);
+            RandLAPACK::linops::DenseLinOp<double> op_row(rows, cols, A_row.data(), lda, Layout::RowMajor);
+            EXPECT_NEAR(op_row.fro_nrm(), ref, 1e-13 * ref) << rows << " x " << cols << ", row-major, lda " << lda;
+        }
+    }
+}

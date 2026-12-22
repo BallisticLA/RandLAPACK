@@ -67,6 +67,9 @@ struct DenseLinOp {
     /// @return Frobenius norm
     T fro_nrm(
     ) {
+        // Row-major storage is column-major storage of the transpose, which has the same norm.
+        if (buff_layout == Layout::RowMajor)
+            return lapack::lange(Norm::Fro, n_cols, n_rows, A_buff, lda);
         return lapack::lange(Norm::Fro, n_rows, n_cols, A_buff, lda);
     }
 
