@@ -857,3 +857,73 @@ TEST_F(TestBQRRP, BQRRP_padded_lda) {
         }
     }
 }
+
+// A nonzero A whose Gaussian sketch underflows (denormal entries) or overflows (a column of +-0.6 * DBL_MAX) is never
+// reported as a zero block. When the sketch's pivot column of A is zero (its sketch gave R_sk(0, 0) zero, Inf or NaN)
+// but the block of A is not, BQRRP returns 1 and stops there as at a zero block: rank counts the columns factored
+// before it (0 here, 1 for "later block", whose second block fails), J is a permutation and tau is zero past the rank.
+// The denormal sketches are exact in every BLAS, so those cases must reach that path; whether an overflowing sketch
+// does depends on how the BLAS sums and how its pivot search treats NaN.
+TEST_F(TestBQRRP, BQRRP_degenerate_sketch_not_reported_as_zero) {
+    const double tiny = std::numeric_limits<double>::denorm_min();
+    const double big = std::numeric_limits<double>::max();
+    struct Case {
+        const char* name; int64_t m, n, b_sz; std::vector<double> A;
+        int64_t rank_ok;      // rank expected with return 0, or -1 if not checked
+        int64_t rank_failed;  // rank expected with return 1
+        bool must_fail;       // some seed must return 1
+    };
+    std::vector<Case> cases;
+    for (int64_t b_sz : {1, 2}) {
+        std::vector<double> denormal(16, 0.0), large(16, 0.0);
+        denormal[8 + 3] = tiny;
+        for (int64_t i = 0; i < 8; ++i)
+            large[8 + i] = (i % 2 ? -0.6 : 0.6) * big;
+        cases.push_back({"denormal", 8, 2, b_sz, denormal, 1, 0, true});
+        cases.push_back({"large", 8, 2, b_sz, large, -1, 0, false});
+    }
+    // Column 0 is 1e-310, column 1 zero, column 2 is 3 * denorm_min: after column 0, the sketch of columns 1 and 2
+    // is zero whenever 3 * denorm_min times its Gaussian entry rounds to zero.
+    std::vector<double> later(24, 0.0);
+    later[0] = 1e-310;
+    later[16 + 3] = 3 * tiny;
+    cases.push_back({"later block", 8, 3, 1, later, 2, 1, true});
+
+    for (const auto& c : cases) {
+        for (auto qr_tall : {Subroutines::QRTall::geqrf, Subroutines::QRTall::cholqr}) {
+            int64_t failed = 0;
+            for (uint32_t seed = 0; seed < 40; ++seed) {
+                SCOPED_TRACE(::testing::Message() << c.name << ", b_sz " << c.b_sz << ", "
+                             << (qr_tall == Subroutines::QRTall::geqrf ? "geqrf" : "cholqr") << ", seed " << seed);
+                std::vector<double> A(c.A), tau(c.n, std::numeric_limits<double>::quiet_NaN());
+                std::vector<int64_t> J(c.n, 0);
+                RandBLAS::RNGState<r123::Philox4x32> state(seed);
+                RandLAPACK::BQRRP<double, r123::Philox4x32> BQRRP(false, c.b_sz);
+                BQRRP.qr_tall = qr_tall;
+                int code = BQRRP.call(c.m, c.n, A.data(), c.m, 1.0, tau.data(), J.data(), state);
+
+                EXPECT_FALSE(code == 0 && BQRRP.rank == 0) << "a nonzero A reported as zero";
+                if (code == 0) {
+                    if (c.rank_ok >= 0) {
+                        EXPECT_EQ(BQRRP.rank, c.rank_ok);
+                    }
+                    continue;
+                }
+                ++failed;
+                EXPECT_EQ(code, 1);
+                EXPECT_EQ(BQRRP.rank, c.rank_failed);
+                std::vector<int64_t> J_sorted(J);
+                std::sort(J_sorted.begin(), J_sorted.end());
+                for (int64_t j = 0; j < c.n; ++j)
+                    EXPECT_EQ(J_sorted[j], j + 1) << "J is not a permutation";
+                for (int64_t i = BQRRP.rank; i < std::min(c.m, c.n); ++i)
+                    EXPECT_EQ(tau[i], 0.0) << "tau[" << i << "]";
+            }
+            std::cout << std::setw(12) << c.name << ",  b_sz " << c.b_sz << ",  " << (qr_tall == Subroutines::QRTall::geqrf ? "geqrf " : "cholqr")
+                      << ":  RETURNED 1 ON " << failed << " OF 40 SEEDS\n";
+            if (c.must_fail) {
+                EXPECT_GT(failed, 0) << c.name << ": no seed reached the failed-sketch path";
+            }
+        }
+    }
+}
