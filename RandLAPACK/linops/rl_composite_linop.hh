@@ -1,6 +1,6 @@
 #pragma once
 
-// Public API: CompositeOperator — implicit product of two linear operators.
+// Public API: CompositeOperator, the implicit product of two linear operators.
 
 #include "rl_exceptions.hh"
 #include "rl_memory.hh"
@@ -54,7 +54,7 @@ private:
     // operands, but doesn't always own them. Who owns what depends on how
     // the CompositeOperator was created:
     //
-    //   Example 1 — User-constructed (both borrowed, shared_ptrs are null):
+    //   Example 1: user-constructed (both borrowed, shared_ptrs are null):
     //
     //       DenseLinOp<double> A(...);
     //       SparseLinOp<double> B(...);
@@ -62,14 +62,14 @@ private:
     //       // comp.left_op and comp.right_op are references to A and B.
     //       // The caller is responsible for keeping A and B alive.
     //
-    //   Example 2 — row_block() (left operand owned, right borrowed):
+    //   Example 2: row_block() (left operand owned, right borrowed):
     //
     //       auto sub = comp.row_block(0, 100);
     //       // sub needs a new LinOp1 for the row-sliced left operand.
     //       // That object is heap-allocated and held by owned_left_.
     //       // sub.right_op still references the original comp.right_op.
     //
-    //   Example 3 — submatrix() (both owned):
+    //   Example 3: submatrix() (both owned):
     //
     //       auto sub = comp.submatrix(0, 0, 100, 50);
     //       // Both operands are new heap-allocated block views,
@@ -110,8 +110,9 @@ public:
     LinOp1 &left_op;         // Reference to the left operator
     LinOp2 &right_op;        // Reference to the right operator
 
-    /// Block size for blocked materialization of the composite operator.
-    /// 0 (default) disables blocking and materializes all columns at once.
+    /// Column-block width of the ColMajor sketch (Side::Right, NoTrans): each block is formed as
+    /// LinOp1 times LinOp2's columns (from materialize_cols when LinOp2 provides it, see
+    /// HasMaterializeCols) and sketched. 0 (default) sketches through the operands unblocked.
     int64_t block_size = 0;
 
     CompositeOperator(
@@ -425,21 +426,30 @@ public:
                     int64_t m_inner = right_op.n_rows;  // = left_op.n_cols
                     int64_t n_rows_left = left_op.n_rows;
                     int64_t b_max = std::min(block_size, n);
+                    // V_block holds columns [j, j + b) of LinOp2: copied by its materialize_cols
+                    // when it has one (then no identity block), else LinOp2 * I_block.
+                    constexpr bool direct = HasMaterializeCols<LinOp2>;
 
-                    auto eye_block = RandLAPACK::util::make_buffer<T>(RandLAPACK::util::checked_mul(n_cols, b_max));
+                    std::unique_ptr<T[]> eye_block;
+                    if constexpr (!direct)
+                        eye_block = RandLAPACK::util::make_buffer<T>(RandLAPACK::util::checked_mul(n_cols, b_max));
                     auto V_block = RandLAPACK::util::make_buffer<T>(RandLAPACK::util::checked_mul(m_inner, b_max));
                     auto W = RandLAPACK::util::make_buffer<T>(RandLAPACK::util::checked_mul(n_rows_left, b_max));
 
                     for (int64_t j = 0; j < n; j += block_size) {
                         int64_t b = std::min(block_size, n - j);
 
-                        std::fill_n(eye_block.get(), n_cols * b, (T)0.0);
-                        for (int64_t i = 0; i < b; ++i)
-                            eye_block[(j + i) + i * n_cols] = (T)1.0;
+                        if constexpr (direct) {
+                            right_op.materialize_cols(j, b, V_block.get(), m_inner);
+                        } else {
+                            std::fill_n(eye_block.get(), n_cols * b, (T)0.0);
+                            for (int64_t i = 0; i < b; ++i)
+                                eye_block[(j + i) + i * n_cols] = (T)1.0;
 
-                        right_op(Side::Left, Layout::ColMajor, Op::NoTrans, Op::NoTrans,
-                                 m_inner, b, n_cols, (T)1.0, eye_block.get(), n_cols,
-                                 (T)0.0, V_block.get(), m_inner);
+                            right_op(Side::Left, Layout::ColMajor, Op::NoTrans, Op::NoTrans,
+                                     m_inner, b, n_cols, (T)1.0, eye_block.get(), n_cols,
+                                     (T)0.0, V_block.get(), m_inner);
+                        }
 
                         left_op(Side::Left, Layout::ColMajor, Op::NoTrans, Op::NoTrans,
                                 n_rows_left, b, m_inner, (T)1.0, V_block.get(), m_inner,
