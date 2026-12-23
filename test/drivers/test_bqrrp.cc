@@ -887,10 +887,12 @@ TEST_F(TestBQRRP, BQRRP_degenerate_sketch_not_reported_as_zero) {
     // is zero whenever 3 * denorm_min times its Gaussian entry rounds to zero. Only geqrf: CholQR squares the
     // subnormal first column, so the rank it reaches depends on how the BLAS handles subnormal products (OpenBLAS
     // 0.3.32 returns 0 with rank 3 on this input), which is a separate question from the one this case tests.
+    // Whether a seed reaches the failed-sketch path here depends on the BLAS (all 40 on Linux OpenBLAS, some with
+    // oneMKL, none on macOS OpenBLAS), so it is not required; both outcomes are checked when they occur.
     std::vector<double> later(24, 0.0);
     later[0] = 1e-310;
     later[16 + 3] = 3 * tiny;
-    cases.push_back({"later block", 8, 3, 1, later, 2, 1, true, true});
+    cases.push_back({"later block", 8, 3, 1, later, 2, 1, false, true});
 
     for (const auto& c : cases) {
         for (auto qr_tall : {Subroutines::QRTall::geqrf, Subroutines::QRTall::cholqr}) {
