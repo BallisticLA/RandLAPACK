@@ -161,6 +161,28 @@ struct RegExplicitSymLinOp {
         int64_t dim, const T* A_buff, int64_t lda, std::vector<T> &arg_regs
     ) : RegExplicitSymLinOp<T>(dim, A_buff, lda, arg_regs.data(), static_cast<int64_t>(arg_regs.size())) {}
 
+    // regs stays a public new[] array (callers read and replace it), so copying and moving manage it by hand.
+    RegExplicitSymLinOp(const RegExplicitSymLinOp &other)
+        : m(other.m), dim(other.dim), A_buff(other.A_buff), lda(other.lda), num_ops(other.num_ops),
+          _eval_includes_reg(other._eval_includes_reg) {
+        if (other.regs != nullptr) {
+            regs = new T[num_ops];
+            std::copy(other.regs, other.regs + num_ops, regs);
+        }
+    }
+
+    // The moved-from operator keeps no regs and num_ops = 0, so an apply that would read them throws.
+    RegExplicitSymLinOp(RegExplicitSymLinOp &&other) noexcept
+        : m(other.m), dim(other.dim), A_buff(other.A_buff), lda(other.lda), num_ops(other.num_ops),
+          regs(other.regs), _eval_includes_reg(other._eval_includes_reg) {
+        other.regs = nullptr;
+        other.num_ops = 0;
+    }
+
+    // The const members rule out assignment.
+    RegExplicitSymLinOp &operator=(const RegExplicitSymLinOp &) = delete;
+    RegExplicitSymLinOp &operator=(RegExplicitSymLinOp &&) = delete;
+
     ~RegExplicitSymLinOp() {
         if (regs != nullptr) delete [] regs;
     }
@@ -264,17 +286,26 @@ struct SpectralPrecond {
         std::swap(V, other.V);
         std::swap(D, other.D);
         std::swap(W, other.W);
+        // "other" holds no buffers now, so its sizes must claim none for a later prep to allocate.
+        other.dim_pre = 0;
+        other.num_rhs = 0;
+        other.num_ops = 0;
     }
 
     // Copy constructor
     // Call as SpectralPrecond<T> spc(other) when we want to copy "other".
     SpectralPrecond(const SpectralPrecond &other)
-        : m(other.dim), dim(other.dim), dim_pre(other.dim_pre), num_rhs(other.num_rhs),  num_ops(other.num_ops)
+        : m(other.dim), dim(other.dim), dim_pre(0), num_rhs(0), num_ops(0)
      {
-        reset_owned_buffers(dim_pre, num_rhs, num_ops);
+        // reset_owned_buffers allocates only past the current sizes, so it starts from zero.
+        reset_owned_buffers(other.dim_pre, other.num_rhs, other.num_ops);
         std::copy(other.V, other.V + dim * dim_pre,        V);
         std::copy(other.D, other.D + dim_pre * num_ops, D);
      }
+
+    // The const members rule out assignment.
+    SpectralPrecond &operator=(const SpectralPrecond &) = delete;
+    SpectralPrecond &operator=(SpectralPrecond &&) = delete;
 
     ~SpectralPrecond() {
         if (D != nullptr) delete [] D;
@@ -356,24 +387,22 @@ struct SpectralPrecond {
         // <----- end step 2
 
         // -----> start step 3
-        int64_t i;
-        #define colB(_i) &B[(_i)*ldb]
-        #define colC(_i) &C[(_i)*ldb]
-        if (beta == (T) 0.0 && alpha == (T) 1.0) {
-            for (i = 0; i < n; ++i)
-                blas::copy(dim, colB(i), 1, colC(i), 1);
-        } else {
-            for (i = 0; i < n; ++i) {
-                T* Ci = colC(i);
+        // C is not read when beta == 0.
+        for (int64_t i = 0; i < n; ++i) {
+            const T* Bi = B + i * ldb;
+            T* Ci = C + i * ldc;
+            if (beta == (T) 0.0) {
+                blas::copy(dim, Bi, 1, Ci, 1);
+                if (alpha != (T) 1.0)
+                    blas::scal(dim, alpha, Ci, 1);
+            } else {
                 blas::scal(dim, beta, Ci, 1);
-                blas::axpy(dim, alpha, colB(i), 1, Ci, 1);
+                blas::axpy(dim, alpha, Bi, 1, Ci, 1);
             }
         }
-        #undef colB
-        #undef colC
         // <----- end step 3
 
-        blas::gemm(layout, blas::Op::NoTrans, blas::Op::NoTrans, dim, n, dim_pre, (T) 1.0, V, dim, W, dim_pre, 1.0, C, ldc);
+        blas::gemm(layout, blas::Op::NoTrans, blas::Op::NoTrans, dim, n, dim_pre, alpha, V, dim, W, dim_pre, (T) 1.0, C, ldc);
         return;
     }
 };
