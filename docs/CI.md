@@ -1,6 +1,6 @@
 # RandLAPACK's GitHub CI
 
-Six workflows run on every push to `main` and on every pull request,
+Seven workflows run on every push to `main` and on every pull request,
 except pull requests into the `cqrrp-gpu-benchmarking` branch:
 
 - **core-linux, core-macos, core-windows** replicate the build recipe by
@@ -10,6 +10,14 @@ except pull requests into the `cqrrp-gpu-benchmarking` branch:
 - **dependency-pins** checks the BLAS++/LAPACK++ pins that every lane builds.
 - **coverage** measures which lines and branches of the library the core
   test suite executes.
+- **cuda-compile** builds the GPU code (library, GPU tests, GPU benchmarks)
+  with CUDA, on a GitHub-hosted runner without a GPU.
+
+An eighth, **gpu-tests**, runs on one of two self-hosted GB10 runners.
+Pushes to `main` go to `spark-1ac0-gb10`. A repository admin can use
+"Run workflow" from `main` to test a pull request or commit on
+`pbody-gb10` at ICSI. Pull requests request approval to test their head on pbody
+([GPU lanes](#gpu-lanes-and-the-self-hosted-runners)).
 
 Each operating system is thus covered by two workflows, a core one and the
 installer one.
@@ -24,7 +32,13 @@ installer one.
 | core-windows | `build-windows` | windows-2022 | MSVC build + tests: oneMKL ILP64 serial, oneMKL ILP64 OpenMP (`/openmp:llvm`), OpenBLAS LP64 serial ("serial" = RandLAPACK's own loops; the BLAS backend is multithreaded in every leg); each leg ends with a stripped-PATH run of a staged test executable | no |
 | core-windows | `windows-spaced-path` | windows-2022 | oneMKL ILP64 copied under `Program Files (x86)\Intel\oneAPI\mkl\latest`, once through `-Backend mkl -MklRoot` and once through `-Backend custom`: fresh BLAS++/LAPACK++ builds whose exported config must name that spaced path, then the test suite | no |
 | coverage | `coverage` | ubuntu-latest | Debug build with `RandLAPACK_ENABLE_COVERAGE=ON` (GCC, OpenBLAS), test run, gcovr report: HTML artifact `coverage-report`, summary on the job page, upload to Codecov | no |
+| cuda-compile | `cuda-compile` | ubuntu-latest, container `nvidia/cuda:13.0.3-devel-ubuntu24.04` | BLAS++/LAPACK++ built with CUDA, RandLAPACK configured with `RequireCUDA=ON`, the GPU test executables and the GPU benchmarks compiled for sm_90 and sm_120 (OpenBLAS); nothing is run | no |
 | dependency-pins | `pins` | ubuntu-latest | `installers/dependency-pins.env`: each commit exists at its URL, a non-empty tag points at its commit, and the pins match the RandBLAS submodule's | no |
+| gpu-tests | `authorize` | ubuntu-latest | For a manual run: fails unless the person who started it is a repository admin and ran it from `main`. Resolves the commit to test (the pull request's head, the commit given, or `main`'s head) and whether it may write the dependency cache (only a commit that `main` contains) | no |
+| gpu-tests | `spark-tests` | self-hosted `spark-1ac0-gb10`, inside Agentbox | Push to `main` only. Waits for the host to report an idle GPU, then builds and runs the sm_121 tests with CUDA and OpenBLAS | no |
+| gpu-tests | `approve-pr` | ubuntu-latest | Waits for a required reviewer of the `gpu-pr` environment before any PR job can use pbody | no |
+| gpu-tests | `gpu-idle` | self-hosted `pbody-gb10`, on the host | Approved PRs and manual runs. Waits up to 20 minutes until no process holds the GPU; if one still does, the GPU tests are skipped with a warning | no |
+| gpu-tests | `gpu-tests` | self-hosted `pbody-gb10`; the job starts a container `nvidia/cuda:13.0.3-devel-ubuntu24.04` with `--gpus all` | Approved PRs and manual runs. GPU tests built for sm_121 (GB10) against OpenBLAS and run: `ctest -L gpu -LE exclusive`, then `ctest -L exclusive` | no |
 | install-script | `install-linux` | ubuntu-latest | `install.sh`: fresh install, idempotent re-run, dependency-discovery path | **yes** |
 | install-script | `install-linux-openblas64` | ubuntu-latest | `install.sh --blas=openblas` with Debian/Ubuntu's `libopenblas64` as the only OpenBLAS: BLAS++ must come out ILP64 and link `libopenblas64`, then the test suite | no |
 | install-script | `install-macos` | macos-latest | `install.sh`: fresh install (default = Accelerate new interface, ILP64, no Homebrew BLAS), idempotent re-run, an explicit `--blas-int=ilp64` re-run | **yes** |
@@ -44,6 +58,9 @@ installer one.
   candidates once they have a green track record. `install-macos-openblas`
   was split out of the required `install-macos`, so it is the first
   candidate.
+- `cuda-compile` is new and not required yet; it is a candidate on the same
+  terms. Keep GPU execution optional so a PR can merge without reserving
+  a GPU or waiting for environment approval.
 
 ## Reproducing CI locally
 
@@ -61,6 +78,26 @@ installer one.
       --html-details coverage-build/coverage/index.html coverage-build
   ```
 - **Installer lanes:** `bash install.sh --yes --no-gpu` from a fresh clone.
+- **GPU lanes:** cuda-compile and pbody run `.github/scripts/cuda-ci.sh` in
+  `nvidia/cuda:13.0.3-devel-ubuntu24.04`. For Agentbox see
+  [GPU lanes](#gpu-lanes-and-the-self-hosted-runners). From the repository root,
+  with the RandBLAS submodule checked out, on a machine with an NVIDIA GPU, a
+  driver for CUDA 13.0 and the NVIDIA Container Toolkit (set `CUDA_ARCHS` to
+  your GPU's compute capability, e.g. `120` for an RTX 50 series card):
+
+  ```bash
+  docker run --rm --gpus all -v "$PWD":/src:ro -w /src -e CUDA_ARCHS=121 \
+      nvidia/cuda:13.0.3-devel-ubuntu24.04 bash -c '
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y \
+            --no-install-recommends ca-certificates git cmake make g++ libopenblas-openmp-dev libgtest-dev
+        git config --global --add safe.directory "*"
+        bash .github/scripts/cuda-ci.sh deps "$CUDA_ARCHS" /tmp/deps
+        bash .github/scripts/cuda-ci.sh build "$CUDA_ARCHS" /tmp/deps /tmp/cuda-ci
+        bash .github/scripts/cuda-ci.sh test /tmp/cuda-ci'
+  ```
+
+  Without a GPU, drop `--gpus all` and the `test` line, and add `benchmarks`
+  to the `build` line, to reproduce cuda-compile.
 - **Windows**, from an x64 developer prompt in the repository root:
   `powershell -ExecutionPolicy Bypass -File .github\scripts\windows\run-ci.ps1 -Task Core -SetupDependencies`
   (add `-Backend openblas` for the OpenBLAS leg) reproduces a core-windows
@@ -77,7 +114,9 @@ installer one.
   request twice: same SHA, same result, double the minutes. A branch with an
   open pull request is covered by the `pull_request` event, and `main` still
   gets a run of its own. A branch with no pull request open gets CI on demand
-  through `workflow_dispatch`.
+  through `workflow_dispatch`. GPU testing on a pull request also needs a
+  maintainer to approve the run
+  ([GPU lanes](#gpu-lanes-and-the-self-hosted-runners)).
 - **`concurrency` supersedes in-flight runs, for pull requests only.**
   Pushing a fix cancels the previous run instead of leaving it going to
   completion. On `main`, `cancel-in-progress` is deliberately false: every
@@ -111,11 +150,131 @@ installer one.
   pinned commit, and rebuilding its roughly 480 tests in every RandLAPACK job
   roughly doubled job times. `install.sh` and `install.ps1` turn them off the
   same way, so every installer lane skips them too.
-- **No job builds or runs the GPU code**
-  ([#215](https://github.com/BallisticLA/RandLAPACK/issues/215)). No job
-  configures with `-DRequireCUDA=ON`, and the GPU drivers compile only in
-  CUDA translation units, so a change that breaks GPU code still passes CI.
-  Build and run the GPU tests locally when you touch GPU code.
+- **The core lanes build no GPU code.** None configures with
+  `-DRequireCUDA=ON`, and the GPU drivers compile only in CUDA translation
+  units. The two GPU lanes below cover them.
+
+### GPU lanes and the self-hosted runners
+
+- **cuda-compile** builds the GPU code on a GitHub-hosted runner without a
+  GPU. **gpu-tests** uses the same script, `.github/scripts/cuda-ci.sh`, on
+  one of two DGX Sparks (NVIDIA GB10, compute capability 12.1, ARM64).
+    - A push to `main` tests the pushed commit on `spark-1ac0-gb10`.
+    - For a pull request, open **Checks**, follow the **gpu-tests** run
+      and choose **Review deployments**. Review the head SHA shown on
+      the approval job, especially any workflow changes. Select **gpu-pr**
+      and **Approve and deploy** to test that head on pbody. This approves
+      a test run only. The result appears on the PR under `gpu-tests`.
+      A new push cancels the earlier run and requests approval again.
+      Without approval, no self-hosted job in this workflow starts for the PR.
+    - In **Settings → Environments → gpu-pr**, keep required reviewers
+      enabled and admin bypass disabled. One listed reviewer can approve.
+      Keep this environment free of secrets. Set it up before enabling
+      the workflow in another repository. An automatically created
+      environment has no approval rules.
+    - For a manual run, choose Actions, gpu-tests, "Run workflow" from
+      `main`. Set `target` to a pull request number (its current head), a
+      full commit SHA, or leave it empty for `main`'s head. All three run
+      on `pbody-gb10` at ICSI. The GitHub-hosted `authorize` job checks
+      that the person starting or re-running a manual run is a repository
+      admin and that the workflow comes from `main`.
+- **One GPU run at a time.** Both test jobs share a concurrency group.
+  Waiting for PR review holds no GPU slot. Only the newest pending test
+  job is kept. Each runner waits up
+  to 20 minutes before checkout for an idle GPU. If it cannot confirm that
+  the GPU is free, the workflow skips the tests with a warning. Re-run later.
+    - On `spark-1ac0-gb10` the `spark-tests` job checks the read-only
+      `/mnt/gpu-status/status` in the same job that runs the tests. The
+      host writes `idle`, `busy` or `unknown` every 10 seconds. Only `idle`
+      with a modification time in the last 30 seconds permits a run.
+      Missing, unreadable, stale or unexpected reports keep the job waiting.
+    - On pbody the `gpu-idle` job runs `nvidia-smi` on the host, where it
+      can see processes outside the container. It logs only the number of
+      processes holding the GPU to protect other ICSI users' privacy.
+    - The four `exclusive` tests (a timing test and three leak checks that read
+      device-wide free memory) run last, one at a time. On GB10 the GPU and
+      the host share one memory, and the free device memory these checks read
+      drops with any host allocation, another user's included, so a large one
+      during the run can still make them fail.
+- **Tests are selected by ctest label.** Every GPU test carries the label
+  `gpu` (`test/CMakeLists.txt`), and the exclusive ones carry `gpu` and
+  `exclusive` (`test/gpu_exclusive_tests.cmake`). The GPU lanes build only
+  the GPU test executables, so `ctest -L gpu` selects exactly what was built.
+  Both lanes discover tests when ctest runs
+  (`CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST`), since cuda-compile
+  cannot run the test executables to list them.
+- **The CUDA architectures are explicit.** BLAS++ compiles CUDA kernels and
+  defaults to `native`, which fails without a GPU, and CUDA 13 dropped the
+  architectures that CMake's `all-major` starts with. cuda-compile builds
+  for sm_90 (H100) and sm_120 (RTX 50 series), gpu-tests for sm_121.
+- **Agentbox on `spark-1ac0-gb10`.** The runner has just the label
+  `spark-1ac0-gb10` (`--no-default-labels --labels spark-1ac0-gb10`).
+  It lives in the persistent rootless Podman container
+  `agentbox-ci-randlapack`. The job runs directly inside it without Docker.
+  A login shell (`bash -lc`) starts `devenv run cuda openblas-omp -- bash`
+  for the `cached-deps`, `build` and `test` steps. CMake builds with at most
+  six jobs. Each run uses a fresh directory under `RUNNER_TEMP` and removes
+  it and the checkout on exit. To check the runner and status publisher
+  on the host, run
+  `systemctl --user status randlapack-runner.service randlapack-gpu-status.service`.
+- **Docker on pbody.** The host runs
+  only the commands written in `gpu-tests.yaml`: check out, start a
+  container, `docker exec` the steps of `cuda-ci.sh` in it, remove it.
+  Everything the repository supplies (build files, sources, scripts) runs
+  inside that container, which sees the checkout read-only, builds under its
+  own `/tmp`, and has no Docker socket. The pbody job avoids a
+  `container:` job: the runner mounts the host's Docker socket into those,
+  which would hand the host to the code under test. The job's last step
+  (`if: always()`) removes the container and the checkout.
+- **Both runners trust workflow files.** The commands come from the event's
+  ref. A PR can change or remove its own environment gate. The fork
+  workflow review below is separate from approving GPU use.
+  Review who can target either runner, especially the persistent container:
+    - Fork pull requests: a fork's pull request runs its own workflow files,
+      and could target either runner by label. Workflow runs for pull
+      requests from outside contributors therefore need a maintainer's
+      approval: Settings, Actions, General, "Require approval for all
+      external contributors". Before approving one, read its changes to
+      `.github/workflows/`.
+    - Branches in this repository: anyone with write access can push a branch
+      whose workflow files target either runner. Grant write access only to
+      people trusted to run code there.
+- **The pbody runner** is the official `actions/runner` release, installed
+  in the runner account's home on pbody as `~/actions-runner` (work
+  directory `~/actions-runner/_work`), and kept running across logouts and
+  reboots by the systemd user service `actions-runner-randlapack` (lingering
+  is enabled for the account; no root needed). It updates itself. To stop it
+  for a while: `systemctl --user stop actions-runner-randlapack` (approved PRs and manual
+  runs then wait in the queue; cancel them in the Actions tab). To register it
+  again, for example after it was removed on GitHub:
+
+  ```bash
+  systemctl --user stop actions-runner-randlapack
+  cd ~/actions-runner
+  # A removal token, then a registration token, from a repository admin:
+  #   gh api -X POST repos/BallisticLA/RandLAPACK/actions/runners/remove-token --jq .token
+  #   gh api -X POST repos/BallisticLA/RandLAPACK/actions/runners/registration-token --jq .token
+  # The runner reads a token from ACTIONS_RUNNER_INPUT_TOKEN, which keeps it
+  # off the command line, where other users of the machine could see it.
+  read -rs ACTIONS_RUNNER_INPUT_TOKEN; export ACTIONS_RUNNER_INPUT_TOKEN  # removal token
+  ./config.sh remove
+  read -rs ACTIONS_RUNNER_INPUT_TOKEN; export ACTIONS_RUNNER_INPUT_TOKEN  # registration token
+  ./config.sh --unattended --url https://github.com/BallisticLA/RandLAPACK \
+      --name pbody-gb10 --labels gpu,gb10 --work _work
+  unset ACTIONS_RUNNER_INPUT_TOKEN
+  systemctl --user start actions-runner-randlapack
+  ```
+
+  To retire it: stop and disable the service, run `./config.sh remove` as
+  above, delete `~/actions-runner`, `~/ci-cache` and
+  `~/.config/systemd/user/actions-runner-randlapack.service`, and remove the
+  CUDA image (`docker image rm nvidia/cuda:13.0.3-devel-ubuntu24.04`).
+- **Disk on pbody.** The CUDA image takes about 6.5 GB, the dependency
+  cache well under 1 GB; a job's checkout and build are deleted when it ends.
+  When the image tag changes, remove the old image with `docker image rm`.
+  Never run `docker system prune` or `docker image prune -a` there: Docker on
+  pbody is shared, and those remove other users' stopped containers and
+  unused images too.
 
 ### Coverage
 
@@ -274,6 +433,8 @@ a cache-miss run is several minutes slower than a warm one.
 | `core-deps-<OS>-v<N>` | core-linux, core-macos (both jobs), coverage (shares core-linux's key) | `runner.workspace`, the checkout's parent (`*-install`) |
 | `installer-deps-<OS>-v<N>` | install-linux | `deps-install/` in the workspace |
 | `windows-*-r<N>` (per backend + shared) | core-windows (`build-windows`, `windows-spaced-path`), install-windows | `runner.workspace\windows-deps` |
+| `cuda-deps-<OS>-cuda<version>-sm<archs>-...-v<N>` | cuda-compile | `/opt/randlapack-cuda-deps` in the container |
+| none: a directory `cuda<version>-sm<archs>-blaspp-<commit>-lapackpp-<commit>-v<N>` | gpu-tests | Separate caches in `$HOME/ci-cache` inside Agentbox and `~/ci-cache` on pbody (mounted at `/ci-cache` in Docker). Each keeps the new entry and the two newest others |
 
 - **To force a rebuild** against fresh upstream clones, bump the `-v`/`-r`
   suffix in the relevant key. When a recipe in `setup.ps1` changes, bump the
@@ -281,8 +442,19 @@ a cache-miss run is several minutes slower than a warm one.
 - **Changing a pin rebuilds BLAS++/LAPACK++ with no suffix bump.** They are
   built at the commits in `installers/dependency-pins.env`, and every key
   that caches them carries those commits.
-- **Random123 is unpinned in the core lanes**, which clone its default
-  branch, so bumping `-v<N>` is also how they pick up a new Random123.
+- **Random123 is unpinned in the core lanes and the GPU lanes**, which
+  clone its default branch, so bumping `-v<N>` (for gpu-tests,
+  `CACHE_REVISION` in `cuda-ci.sh`) is also how they pick up a new
+  Random123.
+- **The GPU lanes' caches carry the CUDA version and architectures**, since
+  BLAS++ compiles CUDA kernels for them. The cuda-compile key spells the CUDA
+  version out. Bump it with the image tag. On pbody the image sets
+  `CUDA_VERSION`. In Agentbox the job reads it from `$CUDA_HOME/version.json`.
+- **Only commits confirmed to be on `main` may update a GPU test cache.**
+  On pbody other commits see a read-only mount, so a pull request cannot
+  leave altered libraries for later runs. A cache miss then builds the
+  dependencies inside the disposable container. If the comparison with
+  `main` fails on a push, Agentbox uses a temporary cache for that run.
 - **The core-macos key carries "accelerate" and "ilp64" tags**, because
   earlier caches hold dependencies built without `-Dblas=accelerate`, or
   LP64.
