@@ -76,7 +76,7 @@ dependency sources:
 
 | Dependency | Pinned to | Where the pin lives |
 |---|---|---|
-| BLAS++, LAPACK++ | the BallisticLA forks, tag `ballistic-2026.10.22` | [`installers/dependency-pins.env`](../installers/dependency-pins.env): each fork's URL, full commit hash and tag |
+| BLAS++, LAPACK++ | the BallisticLA forks, tag `ballistic-2026.10.29` | [`installers/dependency-pins.env`](../installers/dependency-pins.env): each fork's URL, full commit hash and tag |
 | RandBLAS | one commit | the `RandBLAS` submodule, and `RandLAPACK_RandBLAS_PIN` in `CMakeLists.txt` |
 | Random123 | release `v1.14.0` | `installers/install.sh` and the Windows installer |
 | Eigen, Spectra, fast_matrix_market | the source archive of one commit, checked by SHA256 | `extras/CMakeLists.txt` and `benchmark/CMakeLists.txt` ([benchmark/README.md](../benchmark/README.md#pinned-downloads-for-maintainers)) |
