@@ -1,0 +1,74 @@
+name: cuda-compile
+on:
+  pull_request:
+    branches-ignore:
+      - cqrrp-gpu-benchmarking
+  workflow_dispatch:
+  # Only main. A branch with an open pull request is already covered by the
+  # pull_request event above.
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Builds RandLAPACK's CUDA code on a GitHub-hosted runner, which has no GPU:
+# configure with CUDA, then compile the GPU tests and the GPU benchmarks
+# without running them. The gpu-tests workflow runs the tests on a GPU.
+#
+# A container job: on a GitHub-hosted runner the machine is discarded after
+# the job. The image is gpu-tests' for the other architecture, so the two
+# lanes compile with the same CUDA, compiler and OpenBLAS. CUDA_ARCHS
+# names the GPUs the drivers are run on (sm_90, H100; sm_120, RTX 50 series);
+# gpu-tests compiles for sm_121.
+#
+# BLAS++ and LAPACK++ are built with CUDA at the commits in
+# installers/dependency-pins.env and cached under a key carrying both
+# commits, the CUDA version and CUDA_ARCHS. Bump the -v suffix to refresh
+# Random123, which tracks its default branch as in core-linux.
+
+jobs:
+  cuda-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    env:
+      CUDA_ARCHS: "90;120"
+      DEPS: /opt/randlapack-cuda-deps
+    steps:
+      # The container runs as root and has no git, which actions/checkout
+      # needs for the submodule, and no zstd, which actions/cache uses.
+      - name: configure OS
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -qq -y --no-install-recommends \
+              ca-certificates git cmake make g++ libopenblas-openmp-dev libgtest-dev zstd
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: read dependency pins
+        id: pins
+        run: bash .github/scripts/dependency-pins.sh export installers/dependency-pins.env
+
+      - name: cache dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS }}
+          key: cuda-deps-${{ runner.os }}-cuda13.0.3-sm90-120-blaspp-${{ steps.pins.outputs.BLASPP_REF }}-lapackpp-${{ steps.pins.outputs.LAPACKPP_REF }}-v1
+
+      - name: build BLAS++, LAPACK++ and Random123
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/cuda-ci.sh deps "$CUDA_ARCHS" "$DEPS"
+
+      - name: build the library, the GPU tests and the GPU benchmarks
+        run: bash .github/scripts/cuda-ci.sh build "$CUDA_ARCHS" "$DEPS" "$RUNNER_WORKSPACE/cuda-ci" benchmarks

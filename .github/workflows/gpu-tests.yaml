@@ -1,0 +1,178 @@
+name: gpu-tests
+# Runs the GPU tests on the self-hosted runner pbody-gb10, an NVIDIA DGX Spark
+# (GB10, ARM64) shared with other ICSI users; docs/CI.md describes the runner.
+# By default only for pushes to main. A repository admin can also run it on
+# any pull request or commit with "Run workflow" (workflow_dispatch, from
+# main). Pull requests never trigger it: no pull_request event is listed.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Pull request number or full commit SHA to test (empty: the head of main)"
+        required: false
+        default: ""
+
+# One GPU run at a time. Of several waiting runs only the newest is kept.
+concurrency:
+  group: gpu-tests-gb10
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# The jobs on pbody run on its host, but no code from the repository does:
+# the host runs only the commands written in this file, and everything the
+# repository supplies (build files, sources, .github/scripts) runs inside a
+# container the job starts itself. Not a `container:` job, because the runner
+# mounts the host's Docker socket into those, which would hand the host to
+# the code under test.
+jobs:
+  # On a GitHub-hosted runner. Decides what to test and whether the run may
+  # use pbody at all: a manual run must come from a repository admin and use
+  # main's copy of this file. Its output sha is the commit to test; cache is
+  # rw only for a commit that main contains, so code that is not on main
+  # cannot change the dependencies later runs reuse.
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      cache: ${{ steps.target.outputs.cache }}
+    steps:
+      - name: check who asked, and resolve the commit to test
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.triggering_actor }}
+          TARGET: ${{ inputs.target }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            if [[ "$REF" != refs/heads/main ]]; then
+              echo "::error::Run this workflow from main (it ran from $REF), so that main's copy of it decides what runs on the self-hosted runner."
+              exit 1
+            fi
+            permission="$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission)"
+            if [[ "$permission" != admin ]]; then
+              echo "::error::Only repository admins may run the GPU tests by hand; $ACTOR has $permission permission."
+              exit 1
+            fi
+            if [[ "$TARGET" =~ ^[0-9]+$ ]]; then
+              SHA="$(gh api "repos/$REPO/pulls/$TARGET" --jq .head.sha)"
+              echo "Testing pull request #$TARGET at its head $SHA."
+            elif [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]; then
+              SHA="$(gh api "repos/$REPO/commits/$TARGET" --jq .sha)"
+              echo "Testing commit $SHA."
+            elif [[ -n "$TARGET" ]]; then
+              echo "::error::target must be a pull request number or a full 40-character commit SHA, not '$TARGET'."
+              exit 1
+            fi
+          fi
+          # main contains SHA if comparing SHA with main finds main ahead or
+          # identical; if the comparison fails, the cache stays read-only.
+          status="$(gh api "repos/$REPO/compare/$SHA...main" --jq .status)" || status=unknown
+          if [[ "$status" == ahead || "$status" == identical ]]; then cache=rw; else cache=ro; fi
+          echo "Commit $SHA; compared with main: $status; dependency cache: $cache."
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "cache=$cache" >> "$GITHUB_OUTPUT"
+
+  # Inside a container, nvidia-smi lists no processes from outside it, so this
+  # check runs on the host. The log reports only how many processes hold the
+  # GPU, never which: they belong to other users.
+  gpu-idle:
+    needs: authorize
+    runs-on: [self-hosted, linux, ARM64, gpu, gb10]
+    timeout-minutes: 25
+    outputs:
+      free: ${{ steps.wait.outputs.free }}
+    steps:
+      - name: wait until no process holds the GPU
+        id: wait
+        run: |
+          deadline=$(( $(date +%s) + 20 * 60 ))
+          while :; do
+            pids="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" \
+                || { echo "::error::nvidia-smi failed on the runner host."; exit 1; }
+            if [[ -z "$pids" ]]; then
+              echo "The GPU is free."
+              echo "free=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            count="$(wc -l <<< "$pids")"
+            if (( $(date +%s) >= deadline )); then
+              msg="The GPU tests did not run: $count other process(es) held the GPU for 20 minutes. Re-run this workflow later."
+              echo "::warning::$msg"
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              echo "free=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "$count other process(es) hold the GPU; checking again in a minute."
+            sleep 60
+          done
+
+  # Each job starts a fresh container, which sees the checkout read-only and
+  # builds under /tmp; the last step removes it and the checkout, so a job
+  # leaves nothing behind on the host but the dependency cache. BLAS++,
+  # LAPACK++ and Random123 are cached on the host in /home/maxm/ci-cache, one
+  # directory per CUDA version, architecture and pair of pinned commits
+  # (CACHE_REVISION in cuda-ci.sh rebuilds them). Runs of a commit that main
+  # does not contain see the cache read-only, so they cannot change what later
+  # runs reuse; with new pins they build the dependencies afresh.
+  gpu-tests:
+    needs: [authorize, gpu-idle]
+    if: needs.gpu-idle.outputs.free == 'true'
+    runs-on: [self-hosted, linux, ARM64, gpu, gb10]
+    timeout-minutes: 90
+    env:
+      IMAGE: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      CUDA_ARCHS: "121"
+      CONTAINER: gpu-tests-${{ github.run_id }}-${{ github.run_attempt }}
+      CACHE: ${{ needs.authorize.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      # sleep bounds the container's life should the runner die mid-job.
+      - name: start the container
+        run: |
+          cache=/home/maxm/ci-cache:/ci-cache
+          if [[ "$CACHE" != rw ]]; then cache="$cache:ro"; fi
+          docker run -d --rm --name "$CONTAINER" --gpus all \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$cache" -w /src \
+              "$IMAGE" sleep 3h
+
+      - name: configure OS
+        run: |
+          docker exec "$CONTAINER" bash -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -qq -y --no-install-recommends \
+                ca-certificates git cmake make g++ libopenblas-openmp-dev libgtest-dev
+            git config --global --add safe.directory "*"'
+
+      - name: build or reuse BLAS++, LAPACK++ and Random123
+        run: docker exec "$CONTAINER" bash .github/scripts/cuda-ci.sh cached-deps "$CUDA_ARCHS" /ci-cache /tmp/deps
+
+      - name: build the GPU tests
+        run: docker exec "$CONTAINER" bash .github/scripts/cuda-ci.sh build "$CUDA_ARCHS" /tmp/deps /tmp/cuda-ci
+
+      - name: run the GPU tests
+        run: docker exec "$CONTAINER" bash .github/scripts/cuda-ci.sh test /tmp/cuda-ci
+
+      - name: remove the container and the checkout
+        if: always()
+        run: |
+          docker rm -f "$CONTAINER" || true
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
