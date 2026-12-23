@@ -2,10 +2,13 @@
 
 #include "rl_blaspp.hh"
 #include "rl_lapackpp.hh"
+#include "rl_exceptions.hh"
 
 #include <RandBLAS.hh>
 #include <iostream>
 #include <cmath>
+#include <limits>
+#include <numeric>
 #include <algorithm>
 #include <vector>
 #include <cstdint>
@@ -141,6 +144,96 @@ bool diag_is_nonzero(int64_t n, const T* R, int64_t ldr) {
     return true;
 }
 
+/// Returns true if no entry of the m-by-n matrix A is an Inf or a NaN.
+/// With m = 1 and lda = ldr + 1 it checks the diagonal of an n-by-n R.
+template <typename T>
+bool all_finite(int64_t m, int64_t n, const T* A, int64_t lda) {
+    for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i < m; ++i)
+            if (!std::isfinite(A[i + j * lda])) return false;
+    return true;
+}
+
+/// One step of incremental condition estimation, as LAPACK's xLAIC1: for a unit x with ||L x||_2 = sest, L lower
+/// triangular, returns sestpr and sets s and c, with s^2 + c^2 = 1, so that ||Lhat [s x; c]||_2 = sestpr is the
+/// largest (largest = true) or smallest such norm, for Lhat = [L 0; w' gamma] and alpha = w' x.
+template <typename T>
+T ice_step(bool largest, T sest, T alpha, T gamma, T& s, T& c) {
+    // [s; c] is a unit eigenvector of [sest^2 + alpha^2, alpha gamma; alpha gamma, gamma^2], and sestpr^2 its
+    // eigenvalue; sest, alpha and gamma are scaled by mu, the largest of their magnitudes.
+    T mu = std::max(sest, std::max(std::abs(alpha), std::abs(gamma)));
+    if (mu == 0) {
+        s = 0;
+        c = 1;
+        return 0;
+    }
+    T a = sest / mu, al = alpha / mu, g = gamma / mu;
+    T d1 = a * a + al * al, d2 = g * g, b = al * g;
+    T l_max = (d1 + d2) / 2 + std::hypot((d1 - d2) / 2, b);
+    // The smallest eigenvalue is det / l_max = (a g)^2 / l_max, which avoids cancellation.
+    T l = largest ? l_max : (a * g) * (a * g) / l_max;
+    T sestpr = largest ? mu * std::sqrt(l_max) : mu * a * std::abs(g) / std::sqrt(l_max);
+    // Two forms of the eigenvector; the longer is the more accurate. Both vanish only for a multiple of I.
+    T s1 = b, c1 = l - d1, s2 = l - d2, c2 = b;
+    T n1 = std::hypot(s1, c1), n2 = std::hypot(s2, c2);
+    if (n1 >= n2 && n1 > 0) {
+        s = s1 / n1;
+        c = c1 / n1;
+    } else if (n2 > 0) {
+        s = s2 / n2;
+        c = c2 / n2;
+    } else {
+        s = 1;
+        c = 0;
+    }
+    return sestpr;
+}
+
+/// CQRRPT's and CQRRPT_GPU's rank after potrf returned info (failed column, 1-based; 0 is success, rank k) on the
+/// upper-triangular Cholesky factor R: b - 1 for the largest b, from 2 to info - 1, whose leading b-by-b block has
+/// an incremental 2-norm condition estimate of at most sqrt(tol / u) (b = 2 is not tested), capped at info - 1.
+/// Reads only the leading (info - 1)-by-(info - 1) block of R, which may be all that R holds.
+template <typename T>
+int64_t cholqr_failure_rank(int64_t k, const T* R, int64_t ldr, int64_t info, T tol) {
+    if (info <= 0)
+        return k;
+    // Q loses orthogonality like u * cond(R)^2.
+    T cond_threshold = std::sqrt(tol / std::numeric_limits<T>::epsilon());
+    int64_t done = info - 1;
+    int64_t b = 2;
+    if (done > 2) {
+        // Incremental estimates of the extreme singular values of the leading blocks, with their approximate
+        // singular vectors (of the blocks' transposes): in exact arithmetic, the condition estimate is nondecreasing
+        // in the order and at most the true condition number. O(done^2) in all.
+        T* x_max = new T[2 * done];
+        T* x_min = x_max + done;
+        x_max[0] = x_min[0] = 1;
+        T s_max = std::abs(R[0]);
+        T s_min = s_max;
+        for (int64_t j = 1; j < done; ++j) {
+            const T* w = &R[j * ldr];
+            T alpha_max = blas::dot(j, x_max, 1, w, 1);
+            T alpha_min = blas::dot(j, x_min, 1, w, 1);
+            T s1, c1, s2, c2;
+            s_max = ice_step(true, s_max, alpha_max, R[j + j * ldr], s1, c1);
+            s_min = ice_step(false, s_min, alpha_min, R[j + j * ldr], s2, c2);
+            blas::scal(j, s1, x_max, 1);
+            blas::scal(j, s2, x_min, 1);
+            x_max[j] = c1;
+            x_min[j] = c2;
+            // Blocks from order 3 on; a NaN estimate fails.
+            if (j >= 2) {
+                if (!(s_max <= cond_threshold * s_min))
+                    break;
+                b = j + 1;
+            }
+        }
+        delete[] x_max;
+    }
+    // One column of margin below the largest passing block; the cap drops the failed column for info = 1.
+    return std::min<int64_t>(b - 1, info - 1);
+}
+
 /// Positions columns of A in accordance with the 1-based permutation idx
 /// (GEQP3 style, full length n): on exit, column i of A holds what was
 /// column idx[i] - 1. The first k columns are the caller's contract;
@@ -199,21 +292,6 @@ inline void col_swap(
 
 /// Checks if the given size is larger than available. 
 /// If so, resizes the vector.
-/// Raw-pointer overload of upsize: grow a heap buffer to at least
-/// `needed` elements, reallocating via new/delete[]. Existing contents
-/// are not preserved (this is for working buffers that the caller
-/// re-fills on every call). Pulled from the funnystrompp branch where
-/// it was named util::resize; renamed here to match the std::vector
-/// overload above.
-template <typename T>
-void upsize(T*& buf, int64_t& buf_sz, int64_t needed) {
-    if (needed > buf_sz) {
-        delete[] buf;
-        buf = new T[needed];
-        buf_sz = needed;
-    }
-}
-
 template <typename T>
 T* upsize(
     int64_t target_sz,
@@ -598,7 +676,7 @@ T estimate_spectral_norm(
 ///
 /// @param sp_mat - Sparse matrix (COO, CSR, or CSC format)
 /// @param layout - Memory layout for dense output (ColMajor or RowMajor)
-/// @param dense_mat - Output dense matrix (must be pre-allocated and zero-initialized)
+/// @param dense_mat - Output dense matrix (pre-allocated; every entry is written)
 template <RandBLAS::sparse_data::SparseMatrix SpMat, typename T = typename SpMat::scalar_t>
 void sparse_to_dense(
     const SpMat &sp_mat,
@@ -622,13 +700,10 @@ void sparse_to_dense(
     }
 }
 
-/// Convert a sparse matrix to dense, treating duplicate (row, col) entries by summing their values.
+/// Convert a sparse matrix to dense; an alias for sparse_to_dense().
 ///
-/// This is an alias for sparse_to_dense(). It exists to make caller intent explicit: when the
-/// source matrix was generated with possibly duplicate indices (e.g., from gen_sparse_coo via
-/// COO format), the underlying RandBLAS conversion routines (coo_to_dense, csr_to_dense,
-/// csc_to_dense) sum duplicate entries rather than overwriting. Calling this named alias signals
-/// that the caller is aware of and relying on this summing behavior.
+/// Only a COO matrix has its duplicate (row, col) entries summed (coo_to_dense adds them); for
+/// CSR and CSC, csr_to_dense and csc_to_dense assign each entry, so the last duplicate wins.
 template <RandBLAS::sparse_data::SparseMatrix SpMat, typename T = typename SpMat::scalar_t>
 void sparse_to_dense_summing_duplicates(
     const SpMat &sp_mat,
@@ -654,7 +729,7 @@ template <typename T>
 void symmetrize(int64_t n, T* A, int64_t lda) {
     for (int64_t j = 0; j < n; ++j) {
         for (int64_t i = j + 1; i < n; ++i) {
-            T avg = (T)0.5 * (A[i + j * lda] + A[j + i * lda]);
+            T avg = std::midpoint(A[i + j * lda], A[j + i * lda]);
             A[i + j * lda] = avg;
             A[j + i * lda] = avg;
         }
@@ -683,3 +758,22 @@ inline bool qfa_check_due(int64_t t, int64_t check_every) {
 }
 
 } // end namespace util
+
+namespace RandLAPACK {
+
+/// Rows of a d_factor * n sketch, as CQRRT, CQRRTO_linops and Blendenpik_linops form them: the
+/// product rounded in T, truncated, at least n. Throws if the product is negative, not finite,
+/// or does not fit in int64_t.
+template <typename T>
+inline int64_t cqrrt_sketch_rows(T d_factor, int64_t n) {
+    T prod = d_factor * (T)n;
+    // (T)INT64_MAX rounds to 2^63 in float and double, so this is the exact bound.
+    randlapack_require(prod >= T(0) && prod < (T)std::numeric_limits<int64_t>::max())
+        << "d_factor * n = " << prod << " (d_factor=" << d_factor << ", n=" << n
+        << ") is negative or does not fit in int64_t";
+    int64_t d = (int64_t)prod;
+    if (d < n) d = n;   // the product rounds below n in float for n > 2^24
+    return d;
+}
+
+} // namespace RandLAPACK
