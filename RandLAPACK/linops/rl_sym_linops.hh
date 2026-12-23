@@ -93,8 +93,9 @@ struct ExplicitSymLinOp {
         T* C,
         int64_t ldc
     ) {
-        randlapack_require(ldb >= dim) << "ldb=" << ldb << " < dim=" << dim << " (ldb must be >= operator dimension)";
-        randlapack_require(ldc >= dim) << "ldc=" << ldc << " < dim=" << dim << " (ldc must be >= operator dimension)";
+        const int64_t min_ld = layout == Layout::ColMajor ? dim : n;
+        randlapack_require(ldb >= min_ld) << "ldb=" << ldb << " < " << min_ld;
+        randlapack_require(ldc >= min_ld) << "ldc=" << ldc << " < " << min_ld;
         auto blas_call_uplo = this->uplo;
         if (layout != this->buff_layout)
             blas_call_uplo = (this->uplo == Uplo::Upper) ? Uplo::Lower : Uplo::Upper;
@@ -115,9 +116,7 @@ struct ExplicitSymLinOp {
         }
     }
 
-    /// Apply a dense or sparse sketch. RANDLAPACK_SYMMETRIC_SKETCH enables
-    /// a triangle-aware sparse product with a supporting RandBLAS installation.
-    /// Otherwise the sparse path uses right_spmm and requires both triangles.
+    /// Both dense and sparse sketches read only the stored triangle of A.
     template <RandBLAS::SketchingOperator SkOp>
     void operator()(
         Layout layout,
@@ -128,6 +127,8 @@ struct ExplicitSymLinOp {
         T* C,
         int64_t ldc
     ) {
+        randlapack_require(S.n_rows == dim && S.n_cols == n_vecs)
+            << "expected a " << dim << " x " << n_vecs << " sketch";
         if constexpr (requires { S.buff; S.layout; S.dist; }) {
             // Dense sketch — extract buffer, dispatch to the dense matvec path.
             if (S.buff == nullptr) RandBLAS::fill_dense(S);
@@ -135,24 +136,12 @@ struct ExplicitSymLinOp {
             randblas_require(S.layout == layout);
             (*this)(layout, n_vecs, alpha, S.buff, ldS, beta, C, ldc);
         } else {
-            // Fill once before choosing the triangle-aware or legacy product.
             if (S.nnz < 0) RandBLAS::fill_sparse(S);
-#ifdef RANDLAPACK_SYMMETRIC_SKETCH
             auto apply_uplo = this->uplo;
             if (layout != this->buff_layout)
                 apply_uplo = (apply_uplo == Uplo::Upper) ? Uplo::Lower : Uplo::Upper;
             RandBLAS::sketch_symmetric(layout, apply_uplo, dim, n_vecs,
                 alpha, this->A_buff, this->lda, S, 0, 0, beta, C, ldc);
-#else
-            auto S_coo = RandBLAS::coo_view_of_skop(S);
-            RandBLAS::sparse_data::right_spmm(
-                layout, blas::Op::NoTrans, blas::Op::NoTrans,
-                dim, n_vecs, dim,
-                alpha, this->A_buff, this->lda,
-                S_coo, 0, 0,
-                beta, C, ldc
-            );
-#endif
         }
     }
 };
@@ -243,6 +232,8 @@ struct DiagSymLinOp {
         T* C,
         int64_t ldc
     ) {
+        randlapack_require(S.n_rows == dim && S.n_cols == n_vecs)
+            << "expected a " << dim << " x " << n_vecs << " sketch";
         if constexpr (requires { S.buff; S.layout; S.dist; }) {
             if (S.buff == nullptr) RandBLAS::fill_dense(S);
             int64_t ldS = S.dist.dim_major;
@@ -343,6 +334,8 @@ struct SparseSymLinOp {
         T* C,
         int64_t ldc
     ) {
+        randlapack_require(S.n_rows == dim && S.n_cols == n_vecs)
+            << "expected a " << dim << " x " << n_vecs << " sketch";
         if constexpr (requires { S.buff; S.layout; S.dist; }) {
             if (S.buff == nullptr) RandBLAS::fill_dense(S);
             int64_t ldS = S.dist.dim_major;
