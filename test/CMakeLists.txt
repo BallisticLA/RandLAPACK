@@ -24,6 +24,11 @@ if (GTest_FOUND)
     set(tmp TRUE)
 
     set(RandLAPACK_test_srcs
+        comps/test_lanczos_qfa_block.cc
+        comps/test_lanczos_qfa.cc
+        comps/test_lanczos_qfa_scaling.cc
+        comps/test_lanczos_fa.cc
+        comps/test_lanczos_fa_block.cc
         comps/test_determiter.cc
         comps/test_orth.cc
         comps/test_qb.cc
@@ -53,6 +58,8 @@ if (GTest_FOUND)
         misc/test_pdkernels.cc
         misc/test_thread_caps.cc
         linops/test_svd_residual.cc
+        linops/test_diag_sym_linop.cc
+        linops/test_sparse_sym_linop.cc
         linops/test_linops.cc
         linops/test_downdatable_linop.cc
         linops/test_power_linop.cc
