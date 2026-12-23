@@ -239,8 +239,7 @@ int main(int argc, char** argv) {
                   << "  double and float, and writes the pivot quality of each against CPU CQRRPT, in double.\n"
                   << "  num_runs >= 1 (default 3); d_factor default 2.0; bqrrp_block_sizes, a comma-separated list of\n"
                   << "  BQRRP_GPU block sizes, 0 for CQRRPT's rule (n for n <= 2000), default 64,256,0. Sizes that give\n"
-                  << "  BQRRP_GPU the block size of an earlier one are dropped, and so are all of them when the sketch has\n"
-                  << "  more than 524,280 rows (d = d_factor * n), which CQRRPT_GPU rejects with bqrrp.\n"
+                  << "  BQRRP_GPU the block size of an earlier one are dropped.\n"
                   << "  Example: " << argv[0] << " 100000 1000 5 2.0 64,256,0\n";
         return 1;
     }
@@ -277,14 +276,6 @@ int main(int argc, char** argv) {
         if (end == std::string::npos)
             break;
         start = end + 1;
-    }
-    // CQRRPT_GPU rejects bqrrp when the sketch has more rows than one launch of BQRRP_GPU's gather covers. It
-    // computes d = d_factor * n in the precision of the call, so take the larger of the double and float values.
-    int64_t d = std::max((int64_t) (d_factor * n), (int64_t) ((float) d_factor * n));
-    if (d > 8 * 65535 && !bqrrp_block_sizes.empty()) {
-        std::cout << "Skipping the bqrrp methods: the sketch has d = d_factor * n = " << d
-                  << " rows, more than the 524,280 that CQRRPT_GPU takes with bqrrp\n";
-        bqrrp_block_sizes.clear();
     }
     auto methods = make_methods(bqrrp_block_sizes);
     if (!bench_speed<double>(methods, m, n, num_runs, d_factor, "double") || !bench_speed<float>(methods, m, n, num_runs, (float) d_factor, "float"))

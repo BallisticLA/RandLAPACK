@@ -10,10 +10,12 @@
 
 #include <RandBLAS.hh>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <gtest/gtest.h>
 #include <cusolverDn.h>
 
@@ -1047,9 +1049,8 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_pinned_matches_pageable) {
     }
 }
 
-// More rows than one launch of a 2D device kernel with 8-row thread blocks covers (8 * 65,535 =
-// 524,280), with columns of distinct norms so that the pivots reorder them. Every row must be
-// pivoted and orthogonalized.
+// More rows than one pass of a grid of 8-row thread blocks covers (8 * 65,535 = 524,280), with columns
+// of distinct norms so that the pivots reorder them. Every row must be pivoted and orthogonalized.
 TEST_F(TestCQRRPT, CQRRPT_GPU_very_tall) {
     int64_t m = 600000;
     int64_t n = 8;
@@ -1088,16 +1089,10 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_very_tall) {
     EXPECT_LE(lapack::lange(Norm::Fro, m - tail, n, &AP[tail], m) / norm_A, atol);
 }
 
-// A sketch of more rows than one launch of the gather kernel covers (8 * 65,535 = 524,280): the pivoted sketch is
-// gathered in blocks of rows, as A is. On a 600,000 x 8 A with d = 560,000, CQRRPT_GPU must find rank 8 with both
-// errors within u^0.75. Column 0 of A is nonzero only in rows that the sketch adds into its rows past 524,280 alone,
-// so a gather of the first 524,280 rows only would leave that column of the pivoted sketch zero, and the rank short.
-// Column 1 is nonzero only in rows that the sketch adds into its first d - 524,280 rows alone, which a second block
-// gathered to the start of the pivoted sketch, rather than past 524,280, would overwrite. On a zero A with
-// d = m = 600,000, it must return rank 0, J = 1..n and R = 0. BQRRP_GPU gathers the sketch in one launch: with
-// bqrrp, d = 524,280 must factor A within the same bounds, and d = 560,000 must be rejected (RandLAPACK::Error)
-// with A and R unchanged.
-TEST_F(TestCQRRPT, CQRRPT_GPU_sketch_taller_than_one_gather) {
+// A 560,000-row sketch, past one pass of the gather's grid (8 * 65,535 rows): rank 8 and both errors within u^0.75
+// under luqr and bqrrp. Column 0 of A reaches only sketch rows past 524,280, column 1 only its first d - 524,280,
+// so a gather that skipped or misplaced rows changes the result. A zero A gives rank 0, J = 1..n and R = 0.
+TEST_F(TestCQRRPT, CQRRPT_GPU_sketch_taller_than_one_grid_pass) {
     int64_t m = 600000, n = 8, tail = 524280;
     double d_factor = 70000;
     int64_t d = d_factor * n;
@@ -1167,7 +1162,7 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_sketch_taller_than_one_gather) {
     std::vector<double> Q_b(A), R_b(n * n, 0.0);
     std::vector<int64_t> J_b(n, 0);
     RandBLAS::RNGState<r123::Philox4x32> state_b(seed);
-    ASSERT_EQ(CQRRPT_GPU.call(m, n, Q_b.data(), m, R_b.data(), n, J_b.data(), (double) tail / n, state_b), 0);
+    ASSERT_EQ(CQRRPT_GPU.call(m, n, Q_b.data(), m, R_b.data(), n, J_b.data(), d_factor, state_b), 0);
     int64_t r_b = CQRRPT_GPU.rank;
     EXPECT_EQ(r_b, n);
     auto c_b = factor_checks(m, n, r_b, A, Q_b, R_b, n, J_b);
@@ -1177,12 +1172,6 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_sketch_taller_than_one_gather) {
     RandLAPACK::util::col_swap(m, n, n, AP_b.data(), m, J_b.data());
     blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, m, n, r_b, -1.0, Q_b.data(), m, R_b.data(), n, 1.0, AP_b.data(), m);
     EXPECT_LE(lapack::lange(Norm::Fro, m, n, AP_b.data(), m) / lapack::lange(Norm::Fro, m, n, A.data(), m), atol) << "bqrrp";
-
-    std::vector<double> Q_t(A), R_t(n * n, -777.0);
-    RandBLAS::RNGState<r123::Philox4x32> state_t(seed);
-    EXPECT_THROW(CQRRPT_GPU.call(m, n, Q_t.data(), m, R_t.data(), n, J_b.data(), d_factor, state_t), RandLAPACK::Error);
-    EXPECT_EQ(Q_t, A) << "A changed before the throw";
-    EXPECT_EQ(R_t, std::vector<double>(n * n, -777.0)) << "R changed before the throw";
 }
 
 // On inputs of known rank, CQRRPT_GPU must find CQRRPT's rank, which is the input's, with
@@ -1232,9 +1221,10 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_rank_matches_cpu) {
 }
 
 // Repeated CQRRPT_GPU calls must not grow device memory use, on the full path and on the exits
-// before CholQR: an all-zero input, and an exception from the sketch (nnz = 0, which RandBLAS
-// rejects). cudaMemGetInfo is device wide, so this check assumes no other process allocates on the
-// GPU meanwhile. A device copy of A kept per call would grow memory by about 120 MiB per round.
+// before CholQR: an all-zero input, an exception from the sketch (nnz = 0, which RandBLAS rejects),
+// and one right after the copy of A is enqueued (the fault point CQRRPT_GPU.input_copy_enqueued).
+// cudaMemGetInfo is device wide, so this check assumes no other process allocates on the GPU
+// meanwhile. A device copy of A kept per call would grow memory by about 120 MiB per round.
 TEST_F(TestCQRRPT, CQRRPT_GPU_repeated_calls_no_leak) {
     // Labeled exclusive in ctest (gpu_exclusive_tests.cmake): free memory is device wide, so other GPU processes skew it.
     int64_t m = 20000;
@@ -1253,8 +1243,9 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_repeated_calls_no_leak) {
     RandBLAS::DenseDist D(m, n);
     RandBLAS::fill_dense(D, A_rand.data(), state);
 
-    struct Case { const char* name; const std::vector<double>* A; int64_t nnz; int64_t rank; };
-    const Case cases[] = {{"full rank", &A_rand, 2, n}, {"zero input", &A_zero, 2, 0}, {"exception from the sketch", &A_rand, 0, -1}};
+    struct Case { const char* name; const std::vector<double>* A; int64_t nnz; int64_t rank; bool fault; };
+    const Case cases[] = {{"full rank", &A_rand, 2, n, false}, {"zero input", &A_zero, 2, 0, false},
+                          {"exception from the sketch", &A_rand, 0, -1, false}, {"fault after the copy of A", &A_rand, 2, -1, true}};
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
         RandLAPACK::CQRRPT_GPU<double, r123::Philox4x32> CQRRPT_GPU(false, false, tol);
@@ -1264,8 +1255,11 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_repeated_calls_no_leak) {
         auto run = [&]() {
             std::copy(c.A->begin(), c.A->end(), Q.begin());
             auto s = RandBLAS::RNGState();
+            if (c.fault)
+                RandLAPACK::test_hooks::fault = [](const char* name) { return std::strcmp(name, "CQRRPT_GPU.input_copy_enqueued") == 0; };
             if (c.rank < 0) {
                 EXPECT_ANY_THROW(CQRRPT_GPU.call(m, n, Q.data(), m, R.data(), n, J.data(), 2.0, s));
+                RandLAPACK::test_hooks::fault = nullptr;
             } else {
                 EXPECT_EQ(CQRRPT_GPU.call(m, n, Q.data(), m, R.data(), n, J.data(), 2.0, s), 0);
                 EXPECT_EQ(CQRRPT_GPU.rank, c.rank);
@@ -1475,4 +1469,100 @@ TEST_F(TestCQRRPT, CQRRPT_GPU_bqrrp_properties) {
         SCOPED_TRACE(::testing::Message() << "bqrrp_block_size " << b_sz);
         qrcp_properties(RandLAPACK::CQRRPT_GPU_Subroutines::QRCP::bqrrp, b_sz);
     }
+}
+
+// An exception right after the copy of the caller's A is enqueued (fault point CQRRPT_GPU.input_copy_enqueued)
+// reaches the caller only after the guard drained the queue, before any buffer is freed, with A unchanged and
+// the driver reusable. A is pinned and 128 MiB, so the copy runs for milliseconds.
+TEST_F(TestCQRRPT, CQRRPT_GPU_fault_after_input_copy_drains_queue) {
+    int64_t m = (int64_t) 1 << 19;
+    int64_t n = 32;
+    double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
+    double* A_pinned = nullptr;
+    ASSERT_EQ(cudaMallocHost(&A_pinned, m * n * sizeof(double)), cudaSuccess);
+    std::unique_ptr<double, cudaError_t (*)(void*)> A_owner(A_pinned, &cudaFreeHost);
+    std::vector<double> A(m * n);
+    RandBLAS::DenseDist D(m, n);
+    auto gen_state = RandBLAS::RNGState();
+    RandBLAS::fill_dense(D, A.data(), gen_state);
+    std::copy(A.begin(), A.end(), A_pinned);
+
+    std::vector<double> R(n * n), R_fresh(n * n);
+    std::vector<int64_t> J(n), J_fresh(n);
+    RandLAPACK::CQRRPT_GPU<double, r123::Philox4x32> CQRRPT_GPU(false, false, tol);
+    auto state = RandBLAS::RNGState();
+    std::string what;
+    std::vector<std::string> trace;
+    RandLAPACK::test_hooks::fault = [&trace](const char* name) {
+        trace.emplace_back(name);
+        return std::strcmp(name, "CQRRPT_GPU.input_copy_enqueued") == 0;
+    };
+    try {
+        (void) CQRRPT_GPU.call(m, n, A_pinned, m, R.data(), n, J.data(), 2.0, state);
+    } catch (const RandLAPACK::Error& e) {
+        what = e.what();
+    }
+    RandLAPACK::test_hooks::fault = nullptr;
+    EXPECT_NE(what.find("injected fault after the copy of A"), std::string::npos) << what;
+    // The order of the fault points shows that the guard drained the queue before any buffer was freed;
+    // a timing would not, as cudaFree also synchronizes.
+    auto fired = std::find(trace.begin(), trace.end(), "CQRRPT_GPU.input_copy_enqueued");
+    auto first_exit = std::find_if(fired, trace.end(), [](const std::string& s) { return s == "CompletionGuard.sync" || s == "DeviceBuffer.release"; });
+    ASSERT_NE(first_exit, trace.end()) << "no drain or release after the fault";
+    EXPECT_EQ(*first_exit, "CompletionGuard.sync") << "a buffer was freed before the queue was drained";
+    EXPECT_EQ(std::vector<double>(A_pinned, A_pinned + m * n), A) << "A changed";
+
+    auto s_reused = RandBLAS::RNGState();
+    ASSERT_EQ(CQRRPT_GPU.call(m, n, A_pinned, m, R.data(), n, J.data(), 2.0, s_reused), 0);
+    std::vector<double> Q(A_pinned, A_pinned + m * n);
+    std::copy(A.begin(), A.end(), A_pinned);
+    RandLAPACK::CQRRPT_GPU<double, r123::Philox4x32> CQRRPT_GPU_fresh(false, false, tol);
+    auto s_fresh = RandBLAS::RNGState();
+    ASSERT_EQ(CQRRPT_GPU_fresh.call(m, n, A_pinned, m, R_fresh.data(), n, J_fresh.data(), 2.0, s_fresh), 0);
+    EXPECT_EQ(CQRRPT_GPU.rank, n);
+    EXPECT_EQ(CQRRPT_GPU.rank, CQRRPT_GPU_fresh.rank);
+    EXPECT_TRUE(Q == std::vector<double>(A_pinned, A_pinned + m * n)) << "Q differs from a fresh driver's";
+    EXPECT_EQ(R, R_fresh);
+    EXPECT_EQ(J, J_fresh);
+    cudaError_t ierr = cudaGetLastError();
+    ASSERT_EQ(ierr, cudaSuccess) << cudaGetErrorString(ierr);
+}
+
+// A device error while a call frees its device memory, or while it drains its queue after an exception,
+// must not end the process, as a throw from a destructor would: the release path drops it. A child
+// process makes every device_free and the exception path's queue sync fail (the fault points
+// DeviceBuffer.release and CompletionGuard.sync) and runs a call that completes, with the right rank,
+// and a call that throws right after the copy of A, whose exception reaches the caller unchanged.
+TEST_F(TestCQRRPT, CQRRPT_GPU_release_errors_do_not_terminate) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto child = []() {
+        int64_t m = 2000, n = 50;
+        double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
+        std::vector<double> A(m * n), Q(m * n), R(n * n);
+        std::vector<int64_t> J(n);
+        RandBLAS::DenseDist D(m, n);
+        auto gen_state = RandBLAS::RNGState();
+        RandBLAS::fill_dense(D, A.data(), gen_state);
+        bool fault_mid_call = false;
+        RandLAPACK::test_hooks::fault = [&fault_mid_call](const char* name) {
+            return std::strcmp(name, "DeviceBuffer.release") == 0 || std::strcmp(name, "CompletionGuard.sync") == 0
+                || (fault_mid_call && std::strcmp(name, "CQRRPT_GPU.input_copy_enqueued") == 0);
+        };
+        RandLAPACK::CQRRPT_GPU<double, r123::Philox4x32> CQRRPT_GPU(false, false, tol);
+        for (bool mid : {false, true}) {
+            fault_mid_call = mid;
+            Q = A;
+            auto state = RandBLAS::RNGState();
+            try {
+                int code = CQRRPT_GPU.call(m, n, Q.data(), m, R.data(), n, J.data(), 2.0, state);
+                std::cerr << "returned " << code << ", rank " << CQRRPT_GPU.rank << std::endl;
+            } catch (const RandLAPACK::Error& e) {
+                std::cerr << "caught RandLAPACK::Error: " << e.what() << std::endl;
+            }
+        }
+        RandLAPACK::test_hooks::fault = nullptr;
+        std::exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
+        "returned 0, rank 50.*caught RandLAPACK::Error: CQRRPT_GPU: injected fault after the copy of A was enqueued");
 }

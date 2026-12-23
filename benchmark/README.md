@@ -129,8 +129,7 @@ and in pinned host memory. CQRRPT_GPU runs with each QRCP of the sketch:
 `luqr`, and `bqrrp` at each block size in the comma-separated list
 `bqrrp_block_sizes` (default `64,256,0`, where 0 is CQRRPT's rule). It also
 compares the pivot quality of each method against CPU CQRRPT. The defaults
-are 3 runs and `d_factor` 2.0. The `bqrrp` methods are skipped when the
-sketch has more than 524,280 rows (`d_factor` times `num_columns`).
+are 3 runs and `d_factor` 2.0.
 
 ```shell
 ./CQRRPT_GPU_benchmark 100000 1000 5 2.0 64,256,0

@@ -151,14 +151,17 @@ responsibility, and the guarantee covers only values the computation reads.
   since a throwing destructor would end the host process (a MATLAB or Python session).
 - Every exit from a call that has enqueued work drains the queue first, so a failed call never
   returns while the device still reads the caller's memory.
+- `util::DeviceBuffer` and `util::CompletionGuard` (`RandLAPACK/gpu_functions/rl_device_memory.hh`)
+  implement the two rules above: device memory from BLAS++ freed without throwing, and a guard,
+  declared after the buffers, that drains the queue on every exit.
 - CUDA error checks throw `RandLAPACK::Error`; they never abort.
 
 ## Tests
 
 - The test programs in `test/` define `RandLAPACK_POISON_WORKSPACE` and
   `RandLAPACK_ENABLE_TEST_HOOKS` for every translation unit. Poisoning fills memory handed out
-  uninitialized with NaN (or `-1` for integers), so code that reads stale or uninitialized memory
-  fails. `RL_TEST_FAULT("name")` lets a test force a failure path that no input reaches
+  uninitialized, host or device, with NaN (or `-1` for integers), so code that reads stale or
+  uninitialized memory fails. `RL_TEST_FAULT("name")` lets a test force a failure path that no input reaches
   deterministically.
 - A driver's tests include a reuse test (call on one input, then on another, and compare with a
   fresh object), NaN and Inf injection at entries the driver reads, and a test for each `Status`

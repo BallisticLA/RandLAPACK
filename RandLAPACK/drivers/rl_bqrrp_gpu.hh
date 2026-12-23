@@ -6,6 +6,7 @@
 #include "rl_hqrrp.hh"
 
 #include "rl_cuda_macros.hh"
+#include "rl_device_memory.hh"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
@@ -169,14 +170,21 @@ int BQRRP_GPU<T, RNG>::call(
     T* tau,
     int64_t* J
 ){
-    // An empty A has nothing to factor. Return before allocating anything or creating the
-    // cuSOLVER handle, with the identity pivots that GEQP3 returns for an empty matrix. With no
-    // LU pivots to apply, LUQRCP_piv_process_gpu writes J = 1, ..., n.
+    // An empty A has nothing to factor. Return before creating the queue or allocating anything,
+    // with the identity pivots that GEQP3 returns for an empty matrix. With no LU pivots to apply,
+    // LUQRCP_piv_process_gpu writes J = 1, ..., n.
     if (std::min(m, n) == 0) {
         this -> rank = 0;
         if (n > 0) {
-            RandLAPACK::cuda_kernels::LUQRCP_piv_process_gpu(cudaStreamPerThread, (int64_t) 0, n, J, (int64_t*) nullptr);
-            cudaStreamSynchronize(cudaStreamPerThread);
+            // The launch check also reports an earlier call's error, after this launch succeeded,
+            // so the stream is drained before that exception leaves.
+            try {
+                RandLAPACK::cuda_kernels::LUQRCP_piv_process_gpu(cudaStreamPerThread, (int64_t) 0, n, J, (int64_t*) nullptr);
+            } catch (...) {
+                (void) cudaStreamSynchronize(cudaStreamPerThread);
+                throw;
+            }
+            RandLAPACK_CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread), "BQRRP_GPU: failed to set the pivots of an empty A.")
         }
         return 0;
     }
@@ -253,26 +261,23 @@ int BQRRP_GPU<T, RNG>::call(
     int64_t block_rank = b_sz;
 
     /******************************STREAM/QUEUE/HANDLE*********************************/
+    // The queue outlives every device buffer below, which are freed through it.
     lapack::Queue lapack_queue(0);
     cudaStream_t strm = lapack_queue.stream();
     using lapack::device_info_int;
-    device_info_int* d_info = blas::device_malloc< device_info_int >( 1, lapack_queue );
-    int *d_info_cusolver = nullptr;
-    cudaMalloc(reinterpret_cast<void **>(&d_info_cusolver), sizeof(int));
-    // Create cusolver handle - used for the ORMQR call
-    cusolverDnHandle_t cusolverH = nullptr;
-    cusolverDnCreate(&cusolverH);
-    cusolverDnSetStream(cusolverH, strm);
+    using util::DeviceBuffer;
+    DeviceBuffer<device_info_int> d_info_buffer(1, lapack_queue);
+    device_info_int* d_info = d_info_buffer.get();
 
     /******************************WORKSPACE PARAMETERS*********************************/
-    char* d_work_getrf, * d_work_geqrf;
+    // getrf, geqrf and ormqr size their workspaces at iteration 0; the tall geqrf at every iteration.
+    DeviceBuffer<char> d_work_getrf, d_work_geqrf, d_work_ormqr, d_work_geqrf_opt;
     char* h_work_getrf = nullptr;
     char* h_work_geqrf = nullptr;
-    int lwork_ormqr = 0;
-    T *d_work_ormqr = nullptr;
+    char* h_work_ormqr = nullptr;
     size_t d_size_getrf, h_size_getrf, d_size_geqrf, h_size_geqrf;
+    size_t d_size_ormqr = 0, h_size_ormqr = 0;
 
-    char* d_work_geqrf_opt = nullptr;
     char* h_work_geqrf_opt = nullptr;
     size_t d_size_geqrf_opt, h_size_geqrf_opt;
 
@@ -298,36 +303,33 @@ int BQRRP_GPU<T, RNG>::call(
     //*******************POINTERS TO DATA REQUIRING ADDITIONAL STORAGE BEGIN*******************
     // J_buffer serves as a buffer for the pivots found at every iteration, of size n.
     // At every iteration, it would only hold "cols" entries.
-    int64_t* J_buffer;
-    cudaMallocAsync(&J_buffer, n * sizeof(int64_t), strm);
+    DeviceBuffer<int64_t> J_buffer_owner(n, lapack_queue);
+    int64_t* J_buffer = J_buffer_owner.get();
 
     // Special pivoting buffer for LU factorization, capturing the swaps on A_sk'.
     // Needs to be converted in a proper format of length rows(A_sk')
-    int64_t* J_buffer_lu;
-    cudaMallocAsync(&J_buffer_lu, std::min(d, n) * sizeof(int64_t), strm);
+    DeviceBuffer<int64_t> J_buffer_lu_owner(std::min(d, n), lapack_queue);
+    int64_t* J_buffer_lu = J_buffer_lu_owner.get();
 
     // Pointer to the b_sz by b_sz upper-triangular facor R stored in A_sk after GEQP3.
     T* R_sk = NULL;
 
     // View to the transpose of A_sk.
     // Is of size n * d, with an lda n.   
-    T* A_sk_trans;
-    cudaMallocAsync(&A_sk_trans, n * d * sizeof(T), strm);
+    DeviceBuffer<T> A_sk_trans_owner(n * d, lapack_queue);
+    T* A_sk_trans = A_sk_trans_owner.get();
 
     // Buffer for the R-factor in tall QR, of size b_sz by b_sz, lda b_sz.
     // Also used to store the proper R11_full-factor after the 
     // full Q has been restored form economy Q (the has been found via tall QR);
     // That is done by applying the sign vector D from orhr_col().
     // Eventually, will be used to store R11 (computed via trmm)
-    T* R_tall_qr;
-    cudaMallocAsync(&R_tall_qr, b_sz_const * b_sz_const * sizeof(T), strm);
-    // The trmm forming R11 reads the strictly lower triangle of R_tall_qr, which nothing else
-    // writes; it must start at zero, and cudaMallocAsync can return reused, nonzero memory.
-    cudaMemsetAsync(R_tall_qr, 0, b_sz_const * b_sz_const * sizeof(T), strm);
+    DeviceBuffer<T> R_tall_qr_owner(b_sz_const * b_sz_const, lapack_queue);
+    T* R_tall_qr = R_tall_qr_owner.get();
 
     // Buffer for Tau in GEQP3 and D in orhr_col, of size n.
-    T* Work2;
-    cudaMallocAsync(&Work2, n * sizeof(T), strm);
+    DeviceBuffer<T> Work2_owner(n, lapack_queue);
+    T* Work2 = Work2_owner.get();
 
     // Pointer to the working subportion of the vetcor J
     int64_t* J_work = J;
@@ -340,27 +342,35 @@ int BQRRP_GPU<T, RNG>::call(
     // A_sk and J.
     // This strategy would still require using buffers of size of the original data.
     // A_copy_col_swap trades places with A, so it shares A's leading dimension lda.
-    T* A_copy_col_swap;
-    cudaMallocAsync(&A_copy_col_swap, sizeof(T) * lda * n, strm);
+    // The owners keep the allocations while the working pointers trade places with the caller's.
+    DeviceBuffer<T> A_copy_col_swap_owner(lda * n, lapack_queue);
+    T* A_copy_col_swap = A_copy_col_swap_owner.get();
 
-    T* A_sk_copy_col_swap;
-    cudaMallocAsync(&A_sk_copy_col_swap, sizeof(T) * d * n, strm);
+    DeviceBuffer<T> A_sk_copy_col_swap_owner(d * n, lapack_queue);
+    T* A_sk_copy_col_swap = A_sk_copy_col_swap_owner.get();
     T* A_sk_copy_col_swap_work = A_sk_copy_col_swap;
     
-    int64_t* J_copy_col_swap;
-    cudaMallocAsync(&J_copy_col_swap, sizeof(int64_t) * n, strm);
+    DeviceBuffer<int64_t> J_copy_col_swap_owner(n, lapack_queue);
+    int64_t* J_copy_col_swap = J_copy_col_swap_owner.get();
     int64_t* J_copy_col_swap_work = J_copy_col_swap;
 
     // Device results of the zero-block test and the rank estimate, copied back on strm.
-    T* col_ref_device;
-    cudaMallocAsync(&col_ref_device, sizeof(T), strm);
-    bool* block_zero_device;
-    cudaMallocAsync(&block_zero_device, sizeof(bool), strm);
-    int64_t* block_rank_device;
-    cudaMallocAsync(&block_rank_device, sizeof(int64_t), strm);
+    DeviceBuffer<T> col_ref_owner(1, lapack_queue);
+    T* col_ref_device = col_ref_owner.get();
+    DeviceBuffer<bool> block_zero_owner(1, lapack_queue);
+    bool* block_zero_device = block_zero_owner.get();
+    DeviceBuffer<int64_t> block_rank_owner(1, lapack_queue);
+    int64_t* block_rank_device = block_rank_owner.get();
     
     //*******************POINTERS TO DATA REQUIRING ADDITIONAL STORAGE END*******************
-    cudaStreamSynchronize(strm);
+    // From here on, every exit waits for the queue's work, which reads the caller's A, A_sk, tau
+    // and J, before the buffers above are freed.
+    util::CompletionGuard done(lapack_queue);
+
+    // The trmm forming R11 reads the strictly lower triangle of R_tall_qr, which nothing else
+    // writes; it must start at zero, and device_malloc can return reused, nonzero memory.
+    blas::device_memset(R_tall_qr, 0, b_sz_const * b_sz_const, lapack_queue);
+    lapack_queue.sync();
     if(this -> timing) {
         lapack_queue.sync();
         preallocation_t_stop  = steady_clock::now();
@@ -392,14 +402,16 @@ int BQRRP_GPU<T, RNG>::call(
         // Probing workspace size - performed only once.
         if(iter == 0) {
             lapack::getrf_work_size_bytes(cols, sampling_dimension, A_sk_trans, n, &d_size_getrf, &h_size_getrf, lapack_queue);
-            d_work_getrf = blas::device_malloc< char >( d_size_getrf, lapack_queue );
+            d_work_getrf = DeviceBuffer<char>((int64_t) d_size_getrf, lapack_queue);
         }
-        lapack::getrf(cols, sampling_dimension, A_sk_trans, n, J_buffer_lu, d_work_getrf, d_size_getrf, h_work_getrf, h_size_getrf, d_info, lapack_queue);
+        lapack::getrf(cols, sampling_dimension, A_sk_trans, n, J_buffer_lu, d_work_getrf.get(), d_size_getrf, h_work_getrf, h_size_getrf, d_info, lapack_queue);
         // Fill the pivot vector, apply swaps found via lu on A_sk'.
         RandLAPACK::cuda_kernels::LUQRCP_piv_process_gpu(strm, sampling_dimension, cols, J_buffer, J_buffer_lu);
+        if (RL_TEST_FAULT("BQRRP_GPU.lu_enqueued"))
+            throw RandLAPACK::Error("BQRRP_GPU: injected fault after the LU of the sketch was enqueued");
         
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePushA("copy_A_sk");
             copy_A_sk_t_start = steady_clock::now();
         }
@@ -408,7 +420,7 @@ int BQRRP_GPU<T, RNG>::call(
         std::swap(A_sk_copy_col_swap_work, A_sk_work);
         
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePop();
             copy_A_sk_t_stop = steady_clock::now();
             copy_A_sk_t_dur += duration_cast<microseconds>(copy_A_sk_t_stop - copy_A_sk_t_start).count();
@@ -420,7 +432,7 @@ int BQRRP_GPU<T, RNG>::call(
         RandLAPACK::cuda_kernels::col_swap_gpu(strm, sampling_dimension, cols, cols, A_sk_work, d, A_sk_copy_col_swap_work, d, J_buffer);
 
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePop();
             qrcp_piv_t_stop = steady_clock::now();
             qrcp_piv_t_dur += duration_cast<microseconds>(qrcp_piv_t_stop - qrcp_piv_t_start).count();
@@ -429,9 +441,9 @@ int BQRRP_GPU<T, RNG>::call(
         // Perform an unpivoted QR on A_sk
         if(iter == 0) {
             lapack::geqrf_work_size_bytes(sampling_dimension, cols, A_sk_work, d, &d_size_geqrf, &h_size_geqrf, lapack_queue);
-            d_work_geqrf = blas::device_malloc< char >( d_size_geqrf, lapack_queue );
+            d_work_geqrf = DeviceBuffer<char>((int64_t) d_size_geqrf, lapack_queue);
         }
-        lapack::geqrf(sampling_dimension, cols, A_sk_work, d, Work2, d_work_geqrf, d_size_geqrf, h_work_geqrf, h_size_geqrf, d_info, lapack_queue);
+        lapack::geqrf(sampling_dimension, cols, A_sk_work, d, Work2, d_work_geqrf.get(), d_size_geqrf, h_work_geqrf, h_size_geqrf, d_info, lapack_queue);
         
         if(this -> timing) {
             lapack_queue.sync();
@@ -478,8 +490,8 @@ int BQRRP_GPU<T, RNG>::call(
         // as we would only need to check one column (pivoting moves the column with the largest norm upfront)
         if (iter == 0) {
             RandLAPACK::cuda_kernels::max_abs_async(strm, rows, A_work, col_ref_device);
-            cudaMemcpyAsync(&col_ref, col_ref_device, sizeof(T), cudaMemcpyDeviceToHost, strm);
-            cudaStreamSynchronize(strm);
+            blas::device_memcpy(&col_ref, col_ref_device, 1, lapack_queue);
+            lapack_queue.sync();
         }
         // A NaN entry counts as nonzero, and an Inf in the first pivot column (col_ref Inf) judges
         // no block zero, so the Inf and NaN reach the output.
@@ -542,37 +554,12 @@ int BQRRP_GPU<T, RNG>::call(
             }
             // Past the rank, the reflectors become the identity and the trailing block of A zero.
             if (this -> rank < std::min(m, n)) {
-                cudaMemsetAsync(&tau[this -> rank], 0, (std::min(m, n) - this -> rank) * sizeof(T), strm);
-                cudaMemset2DAsync(&A[lda * this -> rank + this -> rank], lda * sizeof(T), 0, (m - this -> rank) * sizeof(T), n - this -> rank, strm);
+                blas::device_memset(&tau[this -> rank], 0, std::min(m, n) - this -> rank, lapack_queue);
+                RandLAPACK::cuda_kernels::fill_mat_gpu(strm, m - this -> rank, n - this -> rank, &A[lda * this -> rank + this -> rank], lda, (T) 0);
             }
-            lapack_queue.sync();
+            // The device buffers are freed on return.
+            done.finish();
 
-            cudaFree(A_sk_trans);
-            cudaFree(J_buffer);
-            cudaFree(J_buffer_lu);
-            cudaFree(Work2);
-            cudaFree(R_tall_qr);
-            cudaFree(A_copy_col_swap);
-            cudaFree(A_sk_copy_col_swap);
-            cudaFree(J_copy_col_swap);
-            cudaFree(col_ref_device);
-            cudaFree(block_zero_device);
-            cudaFree(block_rank_device);
-
-            // Freeing workspace info variables
-            blas::device_free(d_info, lapack_queue);
-            cudaFree(d_info_cusolver);
-            cusolverDnDestroy(cusolverH);
-            blas::device_free(d_work_getrf, lapack_queue);
-            blas::device_free(d_work_geqrf, lapack_queue);
-
-            // At iteration 0, below allocations have not yet taken place
-            if (iter > 0) {
-                cudaFree(d_work_ormqr);
-                if(this -> qr_tall != GPUSubroutine::QRTall::cholqr){
-                    blas::device_free(d_work_geqrf_opt, lapack_queue);
-                }
-            }
             // End the open NVTX ranges, piv_A (with timing on) and this iteration's, so that the caller's
             // ranges stay balanced.
             if(this -> timing)
@@ -594,11 +581,11 @@ int BQRRP_GPU<T, RNG>::call(
         // If the internal_nb, used in gemqrt and orhr_col is larger than the updated block_rank, it would need to be updated as well.
         // Updating block_rank affects the way the preconditioning is done, which, in its turn, affects CholQR, ORHR_COL, updating A and updating R.
         RandLAPACK::cuda_kernels::naive_rank_est_async(strm, b_sz, this -> tol, R_sk, d, block_rank_device);
-        cudaMemcpyAsync(&block_rank, block_rank_device, sizeof(int64_t), cudaMemcpyDeviceToHost, strm);
-        cudaStreamSynchronize(strm);
+        blas::device_memcpy(&block_rank, block_rank_device, 1, lapack_queue);
+        lapack_queue.sync();
 
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePop();
             piv_A_t_stop  = steady_clock::now();
             piv_A_t_dur  += duration_cast<microseconds>(piv_A_t_stop - piv_A_t_start).count();
@@ -612,7 +599,7 @@ int BQRRP_GPU<T, RNG>::call(
             }
             RandLAPACK::cuda_kernels::copy_gpu(strm, n, J_buffer, 1, J, 1);
             if(this -> timing) {
-                cudaStreamSynchronize(strm);
+                lapack_queue.sync();
                 nvtxRangePop();
                 updating_J_t_stop  = steady_clock::now();
                 updating_J_t_dur  += duration_cast<microseconds>(updating_J_t_stop - updating_J_t_start).count();
@@ -651,7 +638,7 @@ int BQRRP_GPU<T, RNG>::call(
 
             RandLAPACK::cuda_kernels::col_swap_gpu<T>(strm, cols, cols, J_work, J_copy_col_swap_work, J_buffer);
             if(this -> timing) {
-                cudaStreamSynchronize(strm);
+                lapack_queue.sync();
                 nvtxRangePop();
                 updating_J_t_stop  = steady_clock::now();
                 updating_J_t_dur  += duration_cast<microseconds>(updating_J_t_stop - updating_J_t_start).count();
@@ -703,7 +690,7 @@ int BQRRP_GPU<T, RNG>::call(
             RandLAPACK::cuda_kernels::orhr_col_gpu(strm, rows, block_rank, A_work, lda, &tau[curr_sz], Work2);  
 
             if(this -> timing) {
-                cudaStreamSynchronize(strm);
+                lapack_queue.sync();
                 nvtxRangePop();
                 q_reconstruction_t_stop  = steady_clock::now();
                 q_reconstruction_t_dur  += duration_cast<microseconds>(q_reconstruction_t_stop - q_reconstruction_t_start).count();
@@ -722,7 +709,7 @@ int BQRRP_GPU<T, RNG>::call(
             // trmm reads all of R_tall_qr(0:block_rank, 0:b_sz); in a rank-deficient block, columns
             // block_rank:b_sz still hold the previous iteration's R11 and must be zeroed.
             if (block_rank < b_sz)
-                cudaMemset2DAsync(&R_tall_qr[b_sz_const * block_rank], b_sz_const * sizeof(T), 0, block_rank * sizeof(T), b_sz - block_rank, strm);
+                RandLAPACK::cuda_kernels::fill_mat_gpu(strm, block_rank, b_sz - block_rank, &R_tall_qr[b_sz_const * block_rank], b_sz_const, (T) 0);
             blas::trmm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, block_rank, b_sz, (T) 1.0, R_sk, d, R_tall_qr, b_sz_const, lapack_queue);
             // Need to copy R11 over form R_tall_qr into the appropriate space in A.
             // We cannot avoid this copy, since trmm() assumes R_tall_qr is a square matrix.
@@ -745,15 +732,15 @@ int BQRRP_GPU<T, RNG>::call(
             //if(iter == 0) {
                 lapack::geqrf_work_size_bytes(rows, b_sz, A_work, lda, &d_size_geqrf_opt, &h_size_geqrf_opt, lapack_queue);
                 // Free the previous iteration's workspace before allocating this one's.
-                blas::device_free(d_work_geqrf_opt, lapack_queue);
-                d_work_geqrf_opt = blas::device_malloc< char >( d_size_geqrf_opt, lapack_queue );
+                d_work_geqrf_opt.release();
+                d_work_geqrf_opt = DeviceBuffer<char>((int64_t) d_size_geqrf_opt, lapack_queue);
                 // Below shoudl not be necessary
                 //std::vector<char> h_work_geqrf_vector_opt( h_size_geqrf_opt );
                 //h_work_geqrf_opt = h_work_geqrf_vector_opt.data();
             //}
-            lapack::geqrf(rows, b_sz, A_work, lda, &tau[curr_sz], d_work_geqrf_opt, d_size_geqrf_opt, h_work_geqrf_opt, h_size_geqrf_opt, d_info, lapack_queue);
+            lapack::geqrf(rows, b_sz, A_work, lda, &tau[curr_sz], d_work_geqrf_opt.get(), d_size_geqrf_opt, h_work_geqrf_opt, h_size_geqrf_opt, d_info, lapack_queue);
             if(this -> timing) {
-                cudaStreamSynchronize(strm);
+                lapack_queue.sync();
                 nvtxRangePop();
                 qr_tall_t_stop    = steady_clock::now();
                 qr_tall_t_dur     += duration_cast<microseconds>(qr_tall_t_stop - qr_tall_t_start).count();
@@ -761,7 +748,7 @@ int BQRRP_GPU<T, RNG>::call(
             // R11 is computed and placed in the appropriate space
             R11 = A_work;
         }
-        // apply_trans_q through CuSOLVER's ormqr below
+        // apply_trans_q through LAPACK++'s device ormqr below
         //
         // Perform Q_full' * A_piv(:, block_rank:end) to find R12 and the new "current A."
         // A_piv (Work1) is a rows by cols - b_sz matrix, stored in space of the original A.
@@ -778,17 +765,15 @@ int BQRRP_GPU<T, RNG>::call(
         // If block_rank != b_sz_const (last iteration), only the top block_rank rows (R12) are needed,
         // but Q' must still be applied to all rows: each reflector spans rows 0:rows.
         if (iter == 0) {
-            // Compute optimal workspace size
-            RandLAPACK::cuda_kernels::cusolver_ormqr_buffer_size(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, &lwork_ormqr);
-            // Allocate workspace
-            cudaMalloc(reinterpret_cast<void **>(&d_work_ormqr), sizeof(T) * lwork_ormqr);
+            // Sized at iteration 0; later applications are smaller in m and n.
+            lapack::ormqr_work_size_bytes(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, &d_size_ormqr, &h_size_ormqr, lapack_queue);
+            d_work_ormqr = DeviceBuffer<char>((int64_t) d_size_ormqr, lapack_queue);
         }
-        RandLAPACK::cuda_kernels::cusolver_ormqr(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, d_work_ormqr, lwork_ormqr, d_info_cusolver);
-        // Synchronization required after using cusolver
-        cudaStreamSynchronize(strm);
+        lapack::ormqr(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, d_work_ormqr.get(), d_size_ormqr, h_work_ormqr, h_size_ormqr, d_info, lapack_queue);
+        lapack_queue.sync();
 
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePop();
             apply_transq_t_stop  = steady_clock::now();
             apply_transq_t_dur  += duration_cast<microseconds>(apply_transq_t_stop - apply_transq_t_start).count();
@@ -879,10 +864,11 @@ int BQRRP_GPU<T, RNG>::call(
             }
             // Past the rank, the reflectors become the identity and the trailing block of A zero.
             if (this -> rank < std::min(m, n)) {
-                cudaMemsetAsync(&tau[this -> rank], 0, (std::min(m, n) - this -> rank) * sizeof(T), strm);
-                cudaMemset2DAsync(&A[lda * this -> rank + this -> rank], lda * sizeof(T), 0, (m - this -> rank) * sizeof(T), n - this -> rank, strm);
+                blas::device_memset(&tau[this -> rank], 0, std::min(m, n) - this -> rank, lapack_queue);
+                RandLAPACK::cuda_kernels::fill_mat_gpu(strm, m - this -> rank, n - this -> rank, &A[lda * this -> rank + this -> rank], lda, (T) 0);
             }
-            lapack_queue.sync();
+            // The device buffers are freed on return.
+            done.finish();
 
             if(this -> timing) {
                 total_t_stop = steady_clock::now();
@@ -926,29 +912,6 @@ int BQRRP_GPU<T, RNG>::call(
                 std::cout << "/-------------BQRRP TIMING RESULTS END-------------/\n\n";
             }
 
-            cudaFree(A_sk_trans);        
-            cudaFree(J_buffer); 
-            cudaFree(J_buffer_lu);
-            cudaFree(Work2);
-            cudaFree(R_tall_qr);    
-            cudaFree(A_copy_col_swap);
-            cudaFree(A_sk_copy_col_swap); 
-            cudaFree(J_copy_col_swap);
-            cudaFree(col_ref_device);
-            cudaFree(block_zero_device);
-            cudaFree(block_rank_device);
-
-            // Freeing workspace info variables
-            blas::device_free(d_info, lapack_queue);
-            cudaFree(d_info_cusolver);
-            cusolverDnDestroy(cusolverH);
-            blas::device_free(d_work_getrf, lapack_queue);
-            blas::device_free(d_work_geqrf, lapack_queue);
-
-            cudaFree(d_work_ormqr);
-            if(this -> qr_tall != GPUSubroutine::QRTall::cholqr){
-                blas::device_free(d_work_geqrf_opt, lapack_queue);
-            }
             // End this iteration's NVTX range, so that the caller's ranges stay balanced.
             nvtxRangePop();
             return 0;
@@ -995,13 +958,14 @@ int BQRRP_GPU<T, RNG>::call(
         cols -= b_sz;
 
         if(this -> timing) {
-            cudaStreamSynchronize(strm);
+            lapack_queue.sync();
             nvtxRangePop();
             sample_update_t_stop  = steady_clock::now();
             sample_update_t_dur  += duration_cast<microseconds>(sample_update_t_stop - sample_update_t_start).count();
         }
         nvtxRangePop();
     }
+    done.finish();
     return 0;
 }
 

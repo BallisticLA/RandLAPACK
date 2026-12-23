@@ -8,6 +8,7 @@
 #include <cusolverDn.h>
 
 #include <RandBLAS.hh>
+#include <cstring>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <chrono>
@@ -506,12 +507,15 @@ TEST_F(TestBQRRP, BQRRP_GPU_vectors) {
 // one at a time); a leak shows up in every round, occasional noise rarely does.
 // The geqrf case also allocates a geqrf workspace per iteration, about 10 MiB per call in all;
 // keeping them would grow memory by about 160 MiB per round of 16 calls, five times the bound.
+// The third case throws from every call once its first LU is enqueued (the fault point
+// BQRRP_GPU.lu_enqueued), so it checks the exception path frees the buffers allocated by then.
 TEST_F(TestBQRRP, BQRRP_GPU_repeated_calls_no_leak) {
     // Labeled exclusive in ctest (gpu_exclusive_tests.cmake): free memory is device wide, so other GPU processes skew it.
-    struct Case { const char* name; GPUSubroutines::QRTall qr_tall; int64_t m, n, d, b_sz; };
+    struct Case { const char* name; GPUSubroutines::QRTall qr_tall; int64_t m, n, d, b_sz; bool fault; };
     const Case cases[] = {
-        {"cholqr", GPUSubroutines::QRTall::cholqr,   64,  16,  32,   8},
-        {"geqrf",  GPUSubroutines::QRTall::geqrf,  1000, 600, 125, 100}
+        {"cholqr", GPUSubroutines::QRTall::cholqr,   64,  16,  32,   8, false},
+        {"geqrf",  GPUSubroutines::QRTall::geqrf,  1000, 600, 125, 100, false},
+        {"fault",  GPUSubroutines::QRTall::geqrf,  1000, 600, 125, 100, true}
     };
     int num_rounds = 3;
     int calls_per_round = 16;
@@ -548,7 +552,12 @@ TEST_F(TestBQRRP, BQRRP_GPU_repeated_calls_no_leak) {
         auto run = [&]() {
             cudaMemcpy(A_device, A.data(), m * n * sizeof(double), cudaMemcpyHostToDevice);
             cudaMemcpy(A_sk_device, A_sk.data(), d * n * sizeof(double), cudaMemcpyHostToDevice);
-            return BQRRP_GPU.call(m, n, A_device, m, A_sk_device, d, tau_device, J_device);
+            if (!c.fault)
+                return BQRRP_GPU.call(m, n, A_device, m, A_sk_device, d, tau_device, J_device);
+            RandLAPACK::test_hooks::fault = [](const char* name) { return std::strcmp(name, "BQRRP_GPU.lu_enqueued") == 0; };
+            EXPECT_THROW((void) BQRRP_GPU.call(m, n, A_device, m, A_sk_device, d, tau_device, J_device), RandLAPACK::Error);
+            RandLAPACK::test_hooks::fault = nullptr;
+            return 0;
         };
 
         // A first call absorbs one-time allocations.
@@ -782,51 +791,11 @@ TEST_F(TestBQRRP, BQRRP_GPU_wide_aspect_clipped_block) {
     }
 }
 
-// BQRRP_GPU's workspace comes from cudaMallocAsync, which returns memory the caller used and
-// freed earlier when the pool keeps freed memory (a raised release threshold). CholQR reads the
-// strictly lower triangle of its R_tall_qr buffer, so BQRRP_GPU must clear that buffer itself.
-TEST_F(TestBQRRP, BQRRP_GPU_cholqr_reused_pool_memory) {
-    // Skip, rather than fail, where the pool setup is unavailable; clear the CUDA error first so
-    // that no later error check in BQRRP_GPU trips over it.
-    int pools_supported = 0;
-    cudaDeviceGetAttribute(&pools_supported, cudaDevAttrMemoryPoolsSupported, 0);
-    if (!pools_supported) {
-        cudaGetLastError();
-        GTEST_SKIP() << "device 0 does not support stream-ordered memory pools";
-    }
-    cudaMemPool_t pool;
-    uint64_t threshold_old = 0;
-    if (cudaDeviceGetDefaultMemPool(&pool, 0) != cudaSuccess ||
-        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold_old) != cudaSuccess) {
-        cudaGetLastError();
-        GTEST_SKIP() << "cannot query the default memory pool";
-    }
-    // Restores the pool for the tests that follow, however this test exits.
-    struct PoolRestore {
-        cudaMemPool_t pool;
-        uint64_t threshold;
-        ~PoolRestore() {
-            cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
-            cudaMemPoolTrimTo(pool, 0);
-        }
-    } pool_restore{pool, threshold_old};
-
-    uint64_t threshold_keep = UINT64_MAX;
-    if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold_keep) != cudaSuccess) {
-        cudaGetLastError();
-        GTEST_SKIP() << "cannot raise the pool's release threshold";
-    }
-    // Leave freed, nonzero stream-ordered memory in the pool.
-    void* dirty = nullptr;
-    size_t dirty_bytes = size_t(64) << 20;
-    if (cudaMallocAsync(&dirty, dirty_bytes, 0) != cudaSuccess) {
-        cudaGetLastError();
-        GTEST_SKIP() << "cannot allocate the " << (dirty_bytes >> 20) << " MiB pool block";
-    }
-    cudaMemsetAsync(dirty, 0x3F, dirty_bytes, 0);
-    cudaFreeAsync(dirty, 0);
-    cudaDeviceSynchronize();
-
+// BQRRP_GPU's device workspace is not initialized: device_malloc can return memory freed earlier, with
+// what it held. Here it holds 0x3F bytes, a finite nonzero double, as test builds fill new device memory
+// with test_hooks::device_poison_byte. CholQR reads the strictly lower triangle of its R_tall_qr
+// buffer, so BQRRP_GPU must clear that buffer itself.
+TEST_F(TestBQRRP, BQRRP_GPU_cholqr_dirty_workspace) {
     int64_t m = 2000;
     int64_t n = 1000;
     int64_t k = n;
@@ -844,6 +813,8 @@ TEST_F(TestBQRRP, BQRRP_GPU_cholqr_reused_pool_memory) {
     RandLAPACK::gen::mat_gen<double, r123::Philox4x32>(m_info, all_data.A.data(), state);
 
     norm__sektch_and_copy_computational_helper<double, r123::Philox4x32>(norm_A, d, all_data, state);
+    struct PoisonRestore { ~PoisonRestore() { RandLAPACK::test_hooks::device_poison_byte = 0xFF; } } poison_restore;
+    RandLAPACK::test_hooks::device_poison_byte = 0x3F;
     test_BQRRP_general<double, RandLAPACK::BQRRP_GPU<double, r123::Philox4x32>>(d, norm_A, all_data, BQRRP_GPU);
 }
 
@@ -984,42 +955,13 @@ TEST_F(TestBQRRP, BQRRP_GPU_zero_block_tail) {
 }
 
 // BQRRP_GPU takes its pivot buffers (J_buffer, J_buffer_lu) and Work2 (the sketch's tau, then
-// orhr_col's sign vector) from cudaMallocAsync, and writes every entry it reads before reading it.
-// So its output must not depend on what the pool held: runs over a pool filled with 0x00 (as a
-// cleared buffer), 0xFF (every int64_t -1, every double NaN) and 0x3F must agree bitwise. The
-// inputs include an exactly zero trailing block, on which getrf factors a zero sketch.
-TEST_F(TestBQRRP, BQRRP_GPU_buffers_reused_pool_memory) {
-    // Skip, rather than fail, where the pool setup is unavailable; clear the CUDA error first so
-    // that no later error check in BQRRP_GPU trips over it.
-    int pools_supported = 0;
-    cudaDeviceGetAttribute(&pools_supported, cudaDevAttrMemoryPoolsSupported, 0);
-    if (!pools_supported) {
-        cudaGetLastError();
-        GTEST_SKIP() << "device 0 does not support stream-ordered memory pools";
-    }
-    cudaMemPool_t pool;
-    uint64_t threshold_old = 0;
-    if (cudaDeviceGetDefaultMemPool(&pool, 0) != cudaSuccess ||
-        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold_old) != cudaSuccess) {
-        cudaGetLastError();
-        GTEST_SKIP() << "cannot query the default memory pool";
-    }
-    // Restores the pool for the tests that follow, however this test exits.
-    struct PoolRestore {
-        cudaMemPool_t pool;
-        uint64_t threshold;
-        ~PoolRestore() {
-            cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
-            cudaMemPoolTrimTo(pool, 0);
-        }
-    } pool_restore{pool, threshold_old};
-
-    uint64_t threshold_keep = UINT64_MAX;
-    if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold_keep) != cudaSuccess) {
-        cudaGetLastError();
-        GTEST_SKIP() << "cannot raise the pool's release threshold";
-    }
-
+// orhr_col's sign vector) from device_malloc, uninitialized, and writes every entry it reads before
+// reading it. So its output must not depend on what they held: runs with its device memory filled with
+// 0x00 (as a cleared buffer), 0xFF (every int64_t -1, every double NaN) and 0x3F, through the test
+// builds' test_hooks::device_poison_byte, must agree bitwise. The inputs include an exactly zero
+// trailing block, on which getrf factors a zero sketch.
+TEST_F(TestBQRRP, BQRRP_GPU_buffers_dirty_workspace) {
+    struct PoisonRestore { ~PoisonRestore() { RandLAPACK::test_hooks::device_poison_byte = 0xFF; } } poison_restore;
     // Columns r:n of A are zero.
     struct Input { const char* name; int64_t m, n, r, b_sz; };
     const Input inputs[] = {
@@ -1051,21 +993,11 @@ TEST_F(TestBQRRP, BQRRP_GPU_buffers_reused_pool_memory) {
             int64_t rank_ref = -1;
             for (int fill : {0x00, 0xFF, 0x3F}) {
                 SCOPED_TRACE(std::string(in.name) + ", " + (qr_tall == GPUSubroutines::QRTall::cholqr ? "cholqr" : "geqrf") + ", fill " + std::to_string(fill));
-                // Leave freed stream-ordered memory holding `fill` in the pool.
-                void* dirty = nullptr;
-                size_t dirty_bytes = size_t(64) << 20;
-                if (cudaMallocAsync(&dirty, dirty_bytes, 0) != cudaSuccess) {
-                    cudaGetLastError();
-                    GTEST_SKIP() << "cannot allocate the " << (dirty_bytes >> 20) << " MiB pool block";
-                }
-                cudaMemsetAsync(dirty, fill, dirty_bytes, 0);
-                cudaFreeAsync(dirty, 0);
-                cudaDeviceSynchronize();
-
                 double norm_A = 0;
                 BQRRPTestData<double> all_data(m, n, r, d);
                 all_data.A = A;
                 norm__sektch_and_copy_computational_helper<double, r123::Philox4x32>(norm_A, d, all_data, state);
+                RandLAPACK::test_hooks::device_poison_byte = fill;
 
                 RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> BQRRP_GPU(false, b_sz);
                 BQRRP_GPU.qr_tall = qr_tall;
@@ -1244,6 +1176,30 @@ TEST_F(TestBQRRP, BQRRP_GPU_padded_lda) {
     }
 }
 
+// More rows than one pass of a grid of 8-row thread blocks covers (8 * 65,535 = 524,280): the column swaps
+// of A must reach every row. Columns of distinct norms make the pivots reorder them.
+TEST_F(TestBQRRP, BQRRP_GPU_more_rows_than_one_grid_pass) {
+    int64_t m = 600000;
+    int64_t n = 8;
+    int64_t b_sz = 4;
+    int64_t d = b_sz;
+    double norm_A = 0;
+    auto state = RandBLAS::RNGState();
+
+    BQRRPTestData<double> all_data(m, n, n, d);
+    RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> BQRRP_GPU(false, b_sz);
+    RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::gaussian);
+    RandLAPACK::gen::mat_gen<double, r123::Philox4x32>(m_info, all_data.A.data(), state);
+    for (int64_t j = 0; j < n; ++j)
+        blas::scal(m, std::pow(2.0, (double) j), &all_data.A[m * j], 1);
+
+    norm__sektch_and_copy_computational_helper<double, r123::Philox4x32>(norm_A, d, all_data, state);
+    test_BQRRP_general<double, RandLAPACK::BQRRP_GPU<double, r123::Philox4x32>>(d, norm_A, all_data, BQRRP_GPU);
+    std::vector<int64_t> identity(n);
+    std::iota(identity.begin(), identity.end(), (int64_t) 1);
+    EXPECT_NE(all_data.J, identity) << "the pivots must reorder the columns for this test to check the swaps";
+}
+
 // An empty A (0 x 16 or 16 x 0) has nothing to factor: BQRRP_GPU must set rank 0 and J to the
 // identity, which is what GEQP3 returns for an empty matrix, and keep no device memory. The bound
 // is the one of BQRRP_GPU_repeated_calls_no_leak, with its assumption that no other process
@@ -1300,4 +1256,120 @@ TEST_F(TestBQRRP, BQRRP_GPU_empty_input) {
                   << ",  SMALLEST GROWTH PER ROUND " << min_growth << " MiB\n";
         EXPECT_LE(min_growth, 32.0) << "device memory grew by at least " << min_growth << " MiB per " << calls_per_round << " calls";
     }
+}
+
+namespace {
+__global__ void noop_kernel() {}
+} // namespace
+
+// With an error left pending by an earlier launch, the empty-input path's launch check throws after
+// its pivot kernel is enqueued; the call must still return only once that kernel has finished.
+TEST_F(TestBQRRP, BQRRP_GPU_empty_input_drains_on_a_pending_error) {
+    int64_t n = (int64_t) 1 << 24;
+    int64_t* J_device;
+    ASSERT_EQ(cudaMalloc(&J_device, n * sizeof(int64_t)), cudaSuccess);
+    RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> BQRRP_GPU(false, 8);
+    noop_kernel<<<1, 2048>>>();  // more threads than a block holds: a recoverable launch error
+    EXPECT_THROW(BQRRP_GPU.call(0, n, nullptr, 1, nullptr, 10, nullptr, J_device), RandLAPACK::Error);
+    EXPECT_EQ(cudaStreamQuery(cudaStreamPerThread), cudaSuccess);
+    std::vector<int64_t> J(n);
+    cudaMemcpy(J.data(), J_device, n * sizeof(int64_t), cudaMemcpyDeviceToHost);
+    for (int64_t j = 0; j < n; ++j) {
+        if (J[j] != j + 1) {
+            ADD_FAILURE() << "J[" << j << "] = " << J[j];
+            break;
+        }
+    }
+    cudaFree(J_device);
+    cudaError_t ierr = cudaGetLastError();
+    ASSERT_EQ(ierr, cudaSuccess) << cudaGetErrorString(ierr);
+}
+
+// After an exception mid-call (the fault point BQRRP_GPU.lu_enqueued, right after the first
+// iteration's LU is enqueued), the driver must work again: once its inputs are restored, its next call
+// returns exactly what a fresh driver returns, for both tall QRs.
+TEST_F(TestBQRRP, BQRRP_GPU_reusable_after_exception) {
+    int64_t m = 1000, n = 600, d = 125, b_sz = 100;
+    auto state = RandBLAS::RNGState();
+    std::vector<double> A(m * n), A_sk(d * n);
+    RandBLAS::DenseDist D(m, n);
+    RandBLAS::fill_dense(D, A.data(), state);
+    // Any d-by-n matrix with A's column space serves as the sketch; take A's leading rows.
+    lapack::lacpy(MatrixType::General, d, n, A.data(), m, A_sk.data(), d);
+    BQRRPTestData<double> all_data(m, n, n, d);
+
+    struct Output { std::vector<double> A, tau; std::vector<int64_t> J; int64_t rank; };
+    auto run = [&](RandLAPACK::BQRRP_GPU<double, r123::Philox4x32>& alg) {
+        cudaMemcpy(all_data.A_device, A.data(), m * n * sizeof(double), cudaMemcpyHostToDevice);
+        cudaMemcpy(all_data.A_sk_device, A_sk.data(), d * n * sizeof(double), cudaMemcpyHostToDevice);
+        Output out{std::vector<double>(m * n), std::vector<double>(n), std::vector<int64_t>(n), -1};
+        EXPECT_EQ(alg.call(m, n, all_data.A_device, m, all_data.A_sk_device, d, all_data.tau_device, all_data.J_device), 0);
+        cudaMemcpy(out.A.data(),   all_data.A_device,   m * n * sizeof(double), cudaMemcpyDeviceToHost);
+        cudaMemcpy(out.tau.data(), all_data.tau_device, n * sizeof(double),     cudaMemcpyDeviceToHost);
+        cudaMemcpy(out.J.data(),   all_data.J_device,   n * sizeof(int64_t),    cudaMemcpyDeviceToHost);
+        out.rank = alg.rank;
+        return out;
+    };
+
+    for (auto qr_tall : {GPUSubroutines::QRTall::cholqr, GPUSubroutines::QRTall::geqrf}) {
+        SCOPED_TRACE(qr_tall == GPUSubroutines::QRTall::cholqr ? "cholqr" : "geqrf");
+        RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> BQRRP_GPU(false, b_sz);
+        BQRRP_GPU.qr_tall = qr_tall;
+        cudaMemcpy(all_data.A_device, A.data(), m * n * sizeof(double), cudaMemcpyHostToDevice);
+        cudaMemcpy(all_data.A_sk_device, A_sk.data(), d * n * sizeof(double), cudaMemcpyHostToDevice);
+        RandLAPACK::test_hooks::fault = [](const char* name) { return std::strcmp(name, "BQRRP_GPU.lu_enqueued") == 0; };
+        EXPECT_THROW((void) BQRRP_GPU.call(m, n, all_data.A_device, m, all_data.A_sk_device, d, all_data.tau_device, all_data.J_device), RandLAPACK::Error);
+        RandLAPACK::test_hooks::fault = nullptr;
+
+        Output reused = run(BQRRP_GPU);
+        RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> fresh_alg(false, b_sz);
+        fresh_alg.qr_tall = qr_tall;
+        Output fresh = run(fresh_alg);
+        EXPECT_EQ(reused.rank, n);
+        EXPECT_EQ(reused.rank, fresh.rank);
+        EXPECT_EQ(reused.A, fresh.A);
+        EXPECT_EQ(reused.tau, fresh.tau);
+        EXPECT_EQ(reused.J, fresh.J);
+        cudaError_t ierr = cudaGetLastError();
+        ASSERT_EQ(ierr, cudaSuccess) << cudaGetErrorString(ierr);
+    }
+}
+
+// A device error while a call frees its device memory, or while it drains its queue after an exception,
+// must not end the process, as a throw from a destructor would: the release path drops it. A child
+// process makes every device_free and the exception path's queue sync fail (the fault points
+// DeviceBuffer.release and CompletionGuard.sync) and runs a call that completes, with the right rank,
+// and a call that throws mid-way, whose exception reaches the caller unchanged.
+TEST_F(TestBQRRP, BQRRP_GPU_release_errors_do_not_terminate) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto child = []() {
+        int64_t m = 1000, n = 600, d = 125, b_sz = 100;
+        auto state = RandBLAS::RNGState();
+        std::vector<double> A(m * n), A_sk(d * n);
+        RandBLAS::DenseDist D(m, n);
+        RandBLAS::fill_dense(D, A.data(), state);
+        lapack::lacpy(MatrixType::General, d, n, A.data(), m, A_sk.data(), d);
+        BQRRPTestData<double> all_data(m, n, n, d);
+        bool fault_mid_call = false;
+        RandLAPACK::test_hooks::fault = [&fault_mid_call](const char* name) {
+            return std::strcmp(name, "DeviceBuffer.release") == 0 || std::strcmp(name, "CompletionGuard.sync") == 0
+                || (fault_mid_call && std::strcmp(name, "BQRRP_GPU.lu_enqueued") == 0);
+        };
+        RandLAPACK::BQRRP_GPU<double, r123::Philox4x32> BQRRP_GPU(false, b_sz);
+        for (bool mid : {false, true}) {
+            fault_mid_call = mid;
+            cudaMemcpy(all_data.A_device, A.data(), m * n * sizeof(double), cudaMemcpyHostToDevice);
+            cudaMemcpy(all_data.A_sk_device, A_sk.data(), d * n * sizeof(double), cudaMemcpyHostToDevice);
+            try {
+                int code = BQRRP_GPU.call(m, n, all_data.A_device, m, all_data.A_sk_device, d, all_data.tau_device, all_data.J_device);
+                std::cerr << "returned " << code << ", rank " << BQRRP_GPU.rank << std::endl;
+            } catch (const RandLAPACK::Error& e) {
+                std::cerr << "caught RandLAPACK::Error: " << e.what() << std::endl;
+            }
+        }
+        RandLAPACK::test_hooks::fault = nullptr;
+        std::exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
+        "returned 0, rank 600.*caught RandLAPACK::Error: BQRRP_GPU: injected fault after the LU of the sketch was enqueued");
 }

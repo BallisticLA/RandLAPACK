@@ -553,9 +553,10 @@ TEST_F(TestUtil_GPU, test_copy_mat_gpu_upper_trapezoid) {
 // col_swap_gpu's in-place overloads, col_swap_gpu_kernel_sequential for a matrix and vec_ell_swap_gpu
 // for a vector, apply the swaps one at a time and keep the remaining pivots in an array that every
 // thread reads. Each trial applies a random permutation J and its inverse K alternately, then J once
-// more, back to back with no host synchronization in between, and compares the result with
-// util::col_swap's. Most trials use random disjoint adjacent transpositions: each costs a grid sync
-// and the quickest pivot update, which leaves the widest window for a race on that array.
+// more, and compares the result with util::col_swap's. Each call finishes its launch before it returns,
+// as it frees its device copy of the pivots, but the race lies within a launch. Most trials use random
+// disjoint adjacent transpositions: each costs a grid sync and the quickest pivot update, which leaves
+// the widest window for a race on that array.
 TEST_F(TestUtil_GPU, test_col_swp_gpu_sequential_stress) {
     int64_t m = 1000;
     int64_t n = 1000;
@@ -646,4 +647,103 @@ TEST_F(TestUtil_GPU, test_col_swp_gpu_tall) {
     all_data.J = {3, 1, 4, 2};
 
     col_swp_gpu<double>(all_data);
+}
+
+// fill_mat_gpu sets an m-by-n block and nothing else: the entries past row m of each lda column and the
+// columns past n keep their values. The tall and wide shapes need more blocks than either grid dimension
+// allows (65,535 blocks of 32 rows, or of 8 columns), so they cover the grid-stride loops.
+TEST_F(TestUtil_GPU, test_fill_mat_gpu) {
+    struct Shape { int64_t m, n, lda, cols; };
+    for (const Shape& s : {Shape{1000, 300, 1007, 301}, Shape{32 * 65535 + 5, 2, 32 * 65535 + 9, 3}, Shape{1, 8 * 65535 + 3, 2, 8 * 65535 + 4}}) {
+        SCOPED_TRACE(::testing::Message() << s.m << " x " << s.n << ", lda " << s.lda);
+        std::vector<double> A(s.lda * s.cols, -1.0);
+        double* A_device;
+        cudaMalloc(&A_device, A.size() * sizeof(double));
+        cudaMemcpy(A_device, A.data(), A.size() * sizeof(double), cudaMemcpyHostToDevice);
+        cudaStream_t strm = cudaStreamPerThread;
+        RandLAPACK::cuda_kernels::fill_mat_gpu(strm, s.m, s.n, A_device, s.lda, 2.5);
+        cudaStreamSynchronize(strm);
+        cudaMemcpy(A.data(), A_device, A.size() * sizeof(double), cudaMemcpyDeviceToHost);
+        cudaFree(A_device);
+        int64_t wrong = 0;
+        for (int64_t j = 0; j < s.cols; ++j)
+            for (int64_t i = 0; i < s.lda; ++i)
+                wrong += A[s.lda * j + i] != ((i < s.m && j < s.n) ? 2.5 : -1.0);
+        EXPECT_EQ(wrong, 0);
+        cudaError_t ierr = cudaGetLastError();
+        ASSERT_EQ(ierr, cudaSuccess) << cudaGetErrorString(ierr);
+    }
+}
+
+namespace {
+__global__ void noop_kernel() {}
+} // namespace
+
+// A launch error throws RandLAPACK::Error with CUDA's message instead of aborting, so a host process
+// (MATLAB, Python) survives it. An invalid launch leaves the error that copy_mat_gpu's launch check
+// reports; a child process makes the calls, so an abort would fail this test rather than end the program.
+TEST_F(TestUtil_GPU, test_launch_error_throws) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto launch = []() {
+        double* A_device;
+        cudaMalloc(&A_device, 2 * sizeof(double));
+        noop_kernel<<<1, 2048>>>();  // more threads than a block holds
+        try {
+            RandLAPACK::cuda_kernels::copy_mat_gpu(cudaStreamPerThread, (int64_t) 1, (int64_t) 1, (const double*) A_device, (int64_t) 1, A_device + 1, (int64_t) 1, false);
+        } catch (const RandLAPACK::Error& e) {
+            std::cerr << "caught RandLAPACK::Error: " << e.what() << std::endl;
+            std::exit(0);
+        }
+        std::exit(1);
+    };
+    EXPECT_EXIT(launch(), ::testing::ExitedWithCode(0), "caught RandLAPACK::Error: Failed to launch copy_mat_gpu\\. CUDA error: ");
+}
+
+// The gather form of col_swap_gpu and copy_mat_gpu on more rows, or more columns, than one pass of their
+// grids covers (65,535 blocks of 8 rows, or of 32 columns): every entry must be written. On an empty
+// matrix both launch nothing.
+TEST_F(TestUtil_GPU, test_gathers_past_one_grid_pass) {
+    cudaStream_t strm = cudaStreamPerThread;
+    for (auto [m, n] : {std::pair<int64_t, int64_t>{8 * 65535 + 3, 3}, std::pair<int64_t, int64_t>{2, 32 * 65535 + 5}}) {
+        SCOPED_TRACE(::testing::Message() << m << " x " << n);
+        std::vector<double> src(m * n), dst(m * n);
+        std::iota(src.begin(), src.end(), 0.0);
+        std::vector<int64_t> J(n);
+        for (int64_t j = 0; j < n; ++j)
+            J[j] = n - j;
+        double *src_device, *dst_device;
+        int64_t* J_device;
+        cudaMalloc(&src_device, m * n * sizeof(double));
+        cudaMalloc(&dst_device, m * n * sizeof(double));
+        cudaMalloc(&J_device, n * sizeof(int64_t));
+        cudaMemcpy(src_device, src.data(), m * n * sizeof(double), cudaMemcpyHostToDevice);
+        cudaMemcpy(J_device, J.data(), n * sizeof(int64_t), cudaMemcpyHostToDevice);
+
+        cudaMemset(dst_device, 0, m * n * sizeof(double));
+        RandLAPACK::cuda_kernels::col_swap_gpu(strm, m, n, n, dst_device, m, src_device, m, J_device);
+        cudaStreamSynchronize(strm);
+        cudaMemcpy(dst.data(), dst_device, m * n * sizeof(double), cudaMemcpyDeviceToHost);
+        int64_t wrong = 0;
+        for (int64_t j = 0; j < n; ++j)
+            for (int64_t i = 0; i < m; ++i)
+                wrong += dst[m * j + i] != src[m * (J[j] - 1) + i];
+        EXPECT_EQ(wrong, 0) << "col_swap_gpu";
+
+        cudaMemset(dst_device, 0, m * n * sizeof(double));
+        RandLAPACK::cuda_kernels::copy_mat_gpu(strm, m, n, (const double*) src_device, m, dst_device, m, false);
+        cudaStreamSynchronize(strm);
+        cudaMemcpy(dst.data(), dst_device, m * n * sizeof(double), cudaMemcpyDeviceToHost);
+        EXPECT_EQ(dst, src) << "copy_mat_gpu";
+
+        cudaFree(src_device);
+        cudaFree(dst_device);
+        cudaFree(J_device);
+    }
+    RandLAPACK::cuda_kernels::col_swap_gpu(strm, (int64_t) 0, (int64_t) 3, (int64_t) 3, (double*) nullptr, (int64_t) 1, (double*) nullptr, (int64_t) 1, (const int64_t*) nullptr);
+    RandLAPACK::cuda_kernels::col_swap_gpu(strm, (int64_t) 3, (int64_t) 0, (int64_t) 0, (double*) nullptr, (int64_t) 3, (double*) nullptr, (int64_t) 3, (const int64_t*) nullptr);
+    RandLAPACK::cuda_kernels::copy_mat_gpu(strm, (int64_t) 0, (int64_t) 3, (const double*) nullptr, (int64_t) 1, (double*) nullptr, (int64_t) 1, false);
+    RandLAPACK::cuda_kernels::copy_mat_gpu(strm, (int64_t) 3, (int64_t) 0, (const double*) nullptr, (int64_t) 3, (double*) nullptr, (int64_t) 3, false);
+    cudaStreamSynchronize(strm);
+    cudaError_t ierr = cudaGetLastError();
+    ASSERT_EQ(ierr, cudaSuccess) << cudaGetErrorString(ierr);
 }
