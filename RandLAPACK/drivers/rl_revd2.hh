@@ -47,11 +47,9 @@ T power_error_est(
 
         // Compute V*E, eigvals diag
         // Using Mat_buf as a buffer for V * diag(eigvals).
-        for (int i = 0, j = 0; i < m * k; ++i) {
-            Mat_buf[i] = V[i] * eigvals[j];
-            if((i + 1) % m == 0 && i != 0)
-                ++j;
-        }
+        for (int64_t j = 0; j < k; ++j)
+            for (int64_t row = 0; row < m; ++row)
+                Mat_buf[row + j * m] = V[row + j * m] * eigvals[j];
 
         // Compute V * diag(eigvals) * V' * g / ||g||
         // Using the third column of vector_buf as a buffer for matrix-vector product
@@ -171,18 +169,21 @@ class REVD2 {
             RandBLAS::RNGState<RNG> error_est_state(state.counter, state.key);
             error_est_state.key.incr(1);
             while(true) {
+                const auto mk = util::checked_mul(m, k);
+                const auto kk = util::checked_mul(k, k);
                 util::upsize(k, eigvals);
-                T* V_dat = util::upsize(m * k, V);
-                T* Y_dat = util::upsize(m * k, this->Y);
-                T* Omega_dat = util::upsize(m * k, this->Omega);
-                T* R_dat = util::upsize(k * k, this->R);
-                T* S_dat = util::upsize(k * k, this->S);
-                T* symrf_work_dat = util::upsize(m * k, this->symrf_work);
+                T* V_dat = util::upsize(mk, V);
+                T* Y_dat = util::upsize(mk, this->Y);
+                util::upsize(mk, this->Omega);
+                T* R_dat = util::upsize(kk, this->R);
+                T* S_dat = util::upsize(kk, this->S);
+                T* symrf_work_dat = util::upsize(mk, this->symrf_work);
 
-                // Construnct a sketching operator
+                // Construct a sketching operator
                 // If CholeskyQR is used for stab/orth here, RF can fail
                 this->syrf.call(A, k, this->Omega, state, symrf_work_dat);
 
+                T* Omega_dat = this->Omega.data();
                 // Y = A * Omega
                 A(Layout::ColMajor, k, 1.0, Omega_dat, m, 0.0, Y_dat, m);
 
@@ -198,18 +199,20 @@ class REVD2 {
                                    (T)1, Omega_dat, m, Y_dat, m, (T)0, R_dat, k);
                     }, -1, "REVD2");
 
+                if (this->error_est_p == 0 || k == m) break;
+
                 // Error estimation
                 // Using the first column of Omega as a buffer for a random vector
                 // To perform the following safely, need to make sure Omega has at least 4 columns
-                Omega_dat = util::upsize(m * 4, this->Omega);
+                Omega_dat = util::upsize(util::checked_mul(m, 4), this->Omega);
                 RandBLAS::DenseDist  g(m, 1);
                 error_est_state = RandBLAS::fill_dense(g, Omega_dat, error_est_state);
 
                 err = power_error_est(A, k, this->error_est_p, Omega_dat, V_dat, Y_dat, eigvals.data()); 
 
-                if(err <= 5 * std::max(tol, nu) || k == m) {
+                if (err <= 5 * std::max(tol, nu)) {
                     break;
-                } else if (2 * k > m) {
+                } else if (k > m / 2) {
                     k = m;
                 } else {
                     k = 2 * k;

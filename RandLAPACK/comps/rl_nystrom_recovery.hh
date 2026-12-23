@@ -70,6 +70,8 @@ T nystrom_recovery(
     }
     const T nu = std::sqrt((T)m) * eps_mach * blas::nrm2(m * k, ws.Y, 1);
 
+    if (!std::isfinite(nu))
+        throw std::runtime_error(std::string(caller) + ": nonfinite sampled image norm");
     add_shift(nu);
     form_gram();
     // Each triangle is accumulated independently. Factor their symmetric
@@ -98,8 +100,10 @@ T nystrom_recovery(
     // B = (A + nu*I)*Omega*C^{-1}, where C^T*C is the shifted Gram.
     blas::trsm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit,
                m, k, (T)1, ws.G, k, ws.Y, m);
-    lapack::gesdd(lapack::Job::SomeVec, m, k, ws.Y, m,
-                  ws.Sigma, U_out, m, ws.VT_B, k);
+    const auto info = lapack::gesdd(lapack::Job::SomeVec, m, k, ws.Y, m,
+                                    ws.Sigma, U_out, m, ws.VT_B, k);
+    if (info != 0)
+        throw std::runtime_error(std::string(caller) + ": gesdd failed with info = " + std::to_string(info));
 
     // Retain every orthonormal column, including those with zero eigenvalue.
     ws.clamped_eigenvalues = 0;

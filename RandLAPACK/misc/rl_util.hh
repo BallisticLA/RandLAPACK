@@ -3,6 +3,7 @@
 #include "rl_blaspp.hh"
 #include "rl_lapackpp.hh"
 #include "rl_exceptions.hh"
+#include "rl_memory.hh"
 
 #include <RandBLAS.hh>
 #include <iostream>
@@ -288,6 +289,20 @@ inline void col_swap(
     }
     for (int64_t i = 0; i < k; ++i)
         idx[i] = std::abs(idx[i]);
+}
+
+/// Grow a caller-owned new[] output buffer without preserving its contents.
+/// Allocate first so a failure leaves the caller's pointer and capacity valid.
+template <typename T>
+void upsize(T*& buf, int64_t& capacity, int64_t needed) {
+    randlapack_require(needed >= 0 && capacity >= 0);
+    randlapack_require(buf != nullptr || capacity == 0);
+    if (needed > capacity) {
+        auto replacement = make_buffer<T>(needed);
+        delete[] buf;
+        buf = replacement.release();
+        capacity = needed;
+    }
 }
 
 /// Checks if the given size is larger than available. 

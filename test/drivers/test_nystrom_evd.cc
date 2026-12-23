@@ -174,4 +174,42 @@ TYPED_TEST(TestNystromEVD, SingularFullSizeSketchRejectsFalseRecovery) {
     }
     FAIL() << "fixture requires a singular 2-by-2 sign sketch";
 }
+
+TYPED_TEST(TestNystromEVD, ReusesBuffersAcrossSketchesAndFailures) {
+    using T = TypeParam;
+    const auto A = this->matrix({T(8), T(4), T(2), T(1)});
+    RandBLAS::RNGState<RNG> state(57);
+    NystromResult<T> result;
+    this->run(A, 2, 2, -1, state, result);
+    auto& ws = result.workspace;
+    T* const Q = ws.Q.data();
+    T* const Y = ws.Y.data();
+    ASSERT_NE(Q, Y);
+    const auto* U = result.U;
+    const auto* lambda = result.lambda;
+
+    auto nonfinite = A;
+    nonfinite[0] = std::numeric_limits<T>::quiet_NaN();
+    EXPECT_THROW(this->run(nonfinite, 1, 1, -1, state, result), std::runtime_error);
+
+    this->run(A, 1, 1, 1, state, result);
+    this->check_basis(result, 4, 1);
+    EXPECT_EQ(ws.Q.data(), Q);
+    EXPECT_EQ(ws.Y.data(), Y);
+    this->run(A, 2, 2, -1, state, result);
+    this->check_basis(result, 4, 2);
+    EXPECT_EQ(ws.Q.data(), Y);
+    EXPECT_EQ(ws.Y.data(), Q);
+    EXPECT_EQ(result.U, U);
+    EXPECT_EQ(result.lambda, lambda);
+}
+
+TYPED_TEST(TestNystromEVD, RejectsNullOutputWithPositiveCapacity) {
+    using T = TypeParam;
+    const auto A = this->matrix({T(2), T(1)});
+    RandBLAS::RNGState<RNG> state(91);
+    NystromResult<T> result;
+    result.U_size = 2;
+    EXPECT_THROW(this->run(A, 1, 1, -1, state, result), RandLAPACK::Error);
+}
 } // namespace
