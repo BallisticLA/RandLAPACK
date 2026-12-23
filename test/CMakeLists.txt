@@ -42,6 +42,7 @@ if (GTest_FOUND)
         drivers/test_krill.cc
         drivers/test_rsvd.cc
         drivers/test_rsvd_linop.cc
+        drivers/test_rs_rf_qb_rsvd.cc
         drivers/test_cqrrpt.cc
         drivers/test_cqrrt.cc
         drivers/test_bqrrp.cc
@@ -62,6 +63,7 @@ if (GTest_FOUND)
         linops/test_sparse_sym_linop.cc
         linops/test_linops.cc
         linops/test_downdatable_linop.cc
+        linops/test_linop_beta_zero.cc
         linops/test_power_linop.cc
         linops/test_transposed_linop.cc
         linops/test_vstack_linop.cc

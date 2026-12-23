@@ -44,25 +44,21 @@ class TestRF : public ::testing::Test
         }
     };
 
+    // PLU-stabilized row sketch, Householder orthonormalization.
     template <typename T, typename RNG>
-    struct algorithm_objects {
-        RandLAPACK::PLUL<T> Stab;
-        RandLAPACK::RS<T, RNG> RS;
-        RandLAPACK::HQRQ<T> Orth_RF;
-        RandLAPACK::RF<T, RNG> RF;
-
-        algorithm_objects(
-            bool verbose, 
-            bool cond_check, 
-            int64_t p, 
-            int64_t passes_per_iteration 
-        ) :
-            Stab(cond_check, verbose),
-            RS(Stab, p, passes_per_iteration, verbose, cond_check),
-            Orth_RF(cond_check, verbose),
-            RF(RS, Orth_RF, verbose, cond_check)
-            {}
-    };
+    static typename RandLAPACK::RF<T, RNG>::Options rf_options(
+        bool verbose, bool cond_check, int64_t p, int64_t passes_per_iteration) {
+        typename RandLAPACK::RF<T, RNG>::Options o;
+        o.rs.passes = p;
+        o.rs.passes_per_stab = passes_per_iteration;
+        o.rs.stab = RandLAPACK::StabMethod::plu;
+        o.rs.cond_check = cond_check;
+        o.rs.verbose = verbose;
+        o.orth = RandLAPACK::OrthMethod::hqr;
+        o.cond_check = cond_check;
+        o.verbose = verbose;
+        return o;
+    }
 
     template <typename T>
     static void orth_and_copy_computational_helper(RFTestData<T> &all_data) {
@@ -72,8 +68,8 @@ class TestRF : public ::testing::Test
 
         lapack::lacpy(MatrixType::General, m, n, all_data.A.data(), m, all_data.A_cpy.data(), m);
         
-        RandLAPACK::HQRQ<T> HQRQ(false, false);
-        HQRQ.call(m, n, all_data.A_cpy.data());
+        std::vector<T> tau(n);
+        ASSERT_EQ(RandLAPACK::orth::hqr(m, n, all_data.A_cpy.data(), m, tau.data()), RandLAPACK::Status::Success);
 
         lapack::lacpy(MatrixType::General, m, n, all_data.A_cpy.data(), m, all_data.Q_hat_cpy.data(), m);
     }
@@ -84,17 +80,17 @@ class TestRF : public ::testing::Test
     /// 2. B - \transpose{Q}A
     /// 3. I - \transpose{Q}Q
     /// 4. A_k - QB = U_k\Sigma_k\transpose{V_k} - QB
-    template <typename T, typename RNG, typename alg_type>
+    template <typename T, typename RNG>
     static void test_RF_general(
-        RFTestData<T> &all_data, 
-        alg_type &all_algs,
+        RFTestData<T> &all_data,
+        RandLAPACK::RF<T, RNG> &RF,
         RandBLAS::RNGState<RNG> &state) {
 
         auto m = all_data.row;
         auto n = all_data.col;
         auto k = all_data.rank;
 
-        all_algs.RF.call(m, n, all_data.A.data(), k, all_data.Q.data(), state);
+        ASSERT_EQ(RF.call(m, n, all_data.A.data(), m, k, all_data.Q.data(), state), RandLAPACK::Status::Success);
 
         // Reassing pointers because Q, B have been resized
         T* Q_dat = all_data.Q.data();
@@ -154,7 +150,7 @@ TEST_F(TestRF, Polynomial_Decay_general1)
     bool cond_check = true;
 
     auto all_data = new RFTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, r123::Philox4x32>(verbose, cond_check, p, passes_per_iteration);
+    RandLAPACK::RF<double, r123::Philox4x32> RF(rf_options<double, r123::Philox4x32>(verbose, cond_check, p, passes_per_iteration));
     
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2025;
@@ -164,10 +160,9 @@ TEST_F(TestRF, Polynomial_Decay_general1)
 
     orth_and_copy_computational_helper(*all_data);
     
-    test_RF_general(*all_data, *all_algs, state);
+    test_RF_general(*all_data, RF, state);
 
     delete all_data;
-    delete all_algs;
 }
 
 TEST_F(TestRF, Polynomial_Decay_general2)
@@ -184,7 +179,7 @@ TEST_F(TestRF, Polynomial_Decay_general2)
     bool cond_check = true;
 
     auto all_data = new RFTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, r123::Philox4x32>(verbose, cond_check, p, passes_per_iteration);
+    RandLAPACK::RF<double, r123::Philox4x32> RF(rf_options<double, r123::Philox4x32>(verbose, cond_check, p, passes_per_iteration));
     
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2025;
@@ -194,8 +189,7 @@ TEST_F(TestRF, Polynomial_Decay_general2)
 
     orth_and_copy_computational_helper(*all_data);
     
-    test_RF_general(*all_data, *all_algs, state);
+    test_RF_general(*all_data, RF, state);
 
     delete all_data;
-    delete all_algs;
 }

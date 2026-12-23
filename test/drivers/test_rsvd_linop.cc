@@ -1,16 +1,42 @@
-#include "rl_rs.hh"
 #include "rl_rsvd.hh"
 #include "rl_sparse_linop.hh"
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <new>
+#include <string>
 #include <vector>
 
 namespace {
 using RNG = RandBLAS::DefaultRNG;
+using RandLAPACK::Status;
+using RandLAPACK::QBStop;
 using RSVD = RandLAPACK::RSVD<double, RNG>;
+using QB = RandLAPACK::QB<double, RNG>;
+
+// Installs a fault hook for the scope of a test and removes it on exit.
+struct FaultHook {
+    explicit FaultHook(std::function<bool(const char*)> f) { RandLAPACK::test_hooks::fault = std::move(f); }
+    ~FaultHook() { RandLAPACK::test_hooks::fault = nullptr; }
+};
+
+// Householder everywhere, so that no stage fails on its own.
+template <typename T>
+typename RandLAPACK::RSVD<T, RNG>::Options hqr_options(int64_t passes, int64_t block, T tol, bool orth_check) {
+    typename RandLAPACK::RSVD<T, RNG>::Options o;
+    o.qb.rf.rs.passes = passes;
+    o.qb.rf.rs.passes_per_stab = 1;
+    o.qb.rf.rs.stab = RandLAPACK::StabMethod::hqr;
+    o.qb.rf.orth = RandLAPACK::OrthMethod::hqr;
+    o.qb.orth = RandLAPACK::OrthMethod::hqr;
+    o.qb.orth_check = orth_check;
+    o.qb.block_size = block;
+    o.qb.tol = tol;
+    return o;
+}
 
 template <typename T>
 void check_sparse_rsvd() {
@@ -28,16 +54,12 @@ void check_sparse_rsvd() {
     const T norm = std::sqrt(T(21));
     const T bound = 200 * std::numeric_limits<T>::epsilon();
     for (int64_t passes : {0, 1, 2, 3}) {
-        RandLAPACK::HQRQ<T> orth(false,false);
-        RandLAPACK::RS<T,RNG> rs(orth,passes,1,false,false);
-        RandLAPACK::RF<T,RNG> rf(rs,orth,false,false);
-        RandLAPACK::QB<T,RNG> qb(rf,orth,false,true);
-        RandLAPACK::RSVD<T,RNG> rsvd(qb,2);
+        RandLAPACK::RSVD<T,RNG> rsvd(hqr_options<T>(passes, 2, bound, true));
         auto state = RandBLAS::RNGState<RNG>();
-        int64_t k = rank;
-        T *u = nullptr, *s = nullptr, *v = nullptr;
-        ASSERT_EQ(rsvd.call(op,norm,k,bound,u,s,v,state),0);
+        ASSERT_EQ(rsvd.call(op,norm,rank,state),Status::Success);
+        const int64_t k = rsvd.info().rank;
         ASSERT_EQ(k,rank);
+        const T *u = rsvd.U().data, *s = rsvd.S().data, *v = rsvd.V().data;
         for (int64_t j = 0; j < n; ++j) {
             for (int64_t i = 0; i < m; ++i) {
                 T reconstructed = 0;
@@ -49,321 +71,29 @@ void check_sparse_rsvd() {
         EXPECT_TRUE(std::equal(saved_values.begin(), saved_values.end(), csc.vals));
         EXPECT_TRUE(std::equal(saved_rows.begin(), saved_rows.end(), csc.rowidxs));
         EXPECT_TRUE(std::equal(saved_columns.begin(), saved_columns.end(), csc.colptr));
-        std::free(u); std::free(s); std::free(v);
     }
 }
 
-struct OtherRows : RandLAPACK::RowSketcher<double,RNG> {
-    int call(int64_t, int64_t, const double*&, int64_t,
-             double*&, RandBLAS::RNGState<RNG>&) override { return 1; }
-};
-struct OtherRangeFinder : RandLAPACK::RangeFinder<double,RNG> {
-    int call(int64_t, int64_t, const double*, int64_t,
-             double*, RandBLAS::RNGState<RNG>&) override { return 1; }
-};
-struct OtherQB : RandLAPACK::QBalg<double,RNG> {
-    int call(int64_t, int64_t, double*, int64_t&, int64_t, double,
-             double*&, double*&, RandBLAS::RNGState<RNG>&) override { return 6; }
-};
-struct FailingOrth : RandLAPACK::Stabilization<double> {
-    int call(int64_t,int64_t,double*) override { return 1; }
-};
-
-// These stabilizers deliberately return unusable bases while reporting success,
-// so the real QB orthogonality checks must detect the numerical failure.
-struct ZeroOrth : RandLAPACK::Stabilization<double> {
-    int call(int64_t m, int64_t n, double* q) override {
-        std::fill(q, q + m*n, 0.0);
-        return 0;
-    }
-};
-struct FirstCoordinateOrth : RandLAPACK::Stabilization<double> {
-    int call(int64_t m, int64_t n, double* q) override {
-        std::fill(q, q + m*n, 0.0);
-        q[0] = 1.0;
-        return 0;
-    }
-};
-struct CyclingCoordinateOrth : RandLAPACK::Stabilization<double> {
-    int64_t next_coordinate = 0;
-    int call(int64_t m, int64_t n, double* q) override {
-        std::fill(q, q + m*n, 0.0);
-        q[next_coordinate++ % m] = 1.0;
-        return 0;
-    }
-};
-struct ScaledOrth : RandLAPACK::Stabilization<double> {
-    int call(int64_t m, int64_t n, double* q) override {
-        for (int64_t i = 0; i < m*n; ++i) q[i] *= 4.0;
-        return 0;
-    }
-};
-
+// Throws the given exception from its apply number `throw_at` (1-based); applies before that are those of
+// the wrapped dense matrix. Exercises exceptions after workspace and factors have been allocated.
 template <typename Exception>
-struct ThrowingOrth : RandLAPACK::Stabilization<double> {
-    int call(int64_t, int64_t, double*) override { throw Exception(); }
-};
-struct OperatorFailure {};
 struct ThrowingOperator {
     using scalar_t = double;
-    const int64_t n_rows = 2, n_cols = 2;
-    void operator()(Layout, Op, Op, int64_t, int64_t, int64_t, double,
-                    const double*, int64_t, double, double*, int64_t) {
-        throw OperatorFailure();
+    const int64_t n_rows, n_cols;
+    RandLAPACK::linops::DenseLinOp<double> inner;
+    int64_t throw_at;
+    int64_t applies = 0;
+    ThrowingOperator(int64_t m, int64_t n, const double* a, int64_t throw_at)
+        : n_rows(m), n_cols(n), inner(m, n, a, m, Layout::ColMajor), throw_at(throw_at) {}
+    void operator()(Layout layout, Op ta, Op tb, int64_t m, int64_t n, int64_t k, double alpha,
+                    const double* B, int64_t ldb, double beta, double* C, int64_t ldc) {
+        if (++applies == throw_at)
+            throw Exception();
+        inner(layout, ta, tb, m, n, k, alpha, B, ldb, beta, C, ldc);
     }
 };
+struct OperatorFailure {};
 
-// Nonnull inputs also check that failure neither frees nor writes caller data.
-struct OutputSentinels {
-    double values[3] = {11.0, 22.0, 33.0};
-    double *u = values, *s = values + 1, *v = values + 2;
-    void expect_unchanged() const {
-        EXPECT_EQ(u, values);
-        EXPECT_EQ(s, values + 1);
-        EXPECT_EQ(v, values + 2);
-        EXPECT_EQ(values[0], 11.0);
-        EXPECT_EQ(values[1], 22.0);
-        EXPECT_EQ(values[2], 33.0);
-    }
-    ~OutputSentinels() {
-        if (u != values) std::free(u);
-        if (s != values + 1) std::free(s);
-        if (v != values + 2) std::free(v);
-    }
-};
-} // namespace
-
-TEST(TestRSVDLinearOperator, SparseFloat) { check_sparse_rsvd<float>(); }
-TEST(TestRSVDLinearOperator, SparseDouble) { check_sparse_rsvd<double>(); }
-
-TEST(TestRSVDLinearOperator, RejectsUnsupportedAlgorithmObjects) {
-    double a[] = {2, 0, 0, 1}, q[2];
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false,false);
-    auto state = RandBLAS::RNGState<RNG>();
-    OtherRows rows;
-    RandLAPACK::RF<double,RNG> rf(rows,orth,false,false);
-    EXPECT_THROW(RandLAPACK::rf_linop(rf,op,1,q,state), RandLAPACK::Error);
-    OtherRangeFinder range_finder;
-    // Custom dense algorithms still satisfy the original constructor API.
-    RandLAPACK::QB<double,RNG> qb(range_finder,orth,false,false);
-    int64_t k = 1;
-    double *u = nullptr, *s = nullptr, *v = nullptr;
-    EXPECT_THROW(qb.call(op,k,1,1e-8,std::sqrt(5.0),u,v,state), RandLAPACK::Error);
-    EXPECT_EQ(u,nullptr);
-    EXPECT_EQ(v,nullptr);
-    OtherQB other_qb;
-    RandLAPACK::RSVD<double,RNG> rsvd(other_qb,1);
-    EXPECT_THROW(rsvd.call(op,std::sqrt(5.0),k,1e-8,u,s,v,state), RandLAPACK::Error);
-}
-
-TEST(TestRSVDLinearOperator, ReturnsStabilizationFailureWithoutCallingSVD) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    FailingOrth orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,false);
-    RandLAPACK::RSVD<double,RNG> rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    double *u = nullptr, *s = nullptr, *v = nullptr;
-    EXPECT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,u,s,v,state),RSVD::QBSubroutineFailure);
-    EXPECT_EQ(k,0);
-    EXPECT_EQ(u,nullptr);
-    EXPECT_EQ(s,nullptr);
-    EXPECT_EQ(v,nullptr);
-}
-
-TEST(TestRSVDLinearOperator, RejectsInvalidInputsBeforeAllocating) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false,false);
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,false);
-    RandLAPACK::RSVD<double,RNG> rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 0;
-    double *u = nullptr, *s = nullptr, *v = nullptr;
-    EXPECT_THROW(rsvd.call(op,1.0,k,1e-8,u,s,v,state), RandLAPACK::Error);
-    k = 3;
-    EXPECT_THROW(rsvd.call(op,1.0,k,1e-8,u,s,v,state), RandLAPACK::Error);
-    k = 1;
-    EXPECT_THROW(rsvd.call(op,0.0,k,1e-8,u,s,v,state), RandLAPACK::Error);
-    EXPECT_THROW(qb.call(op,k,0,1e-8,1.0,u,v,state), RandLAPACK::Error);
-    rs.passes_per_stab = 0;
-    EXPECT_THROW(rsvd.call(op,1.0,k,1e-8,u,s,v,state), RandLAPACK::Error);
-    EXPECT_EQ(u,nullptr);
-    EXPECT_EQ(s,nullptr);
-    EXPECT_EQ(v,nullptr);
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsOnBlockOrthogonalityFailure) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    ZeroOrth orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    OutputSentinels out;
-    EXPECT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,out.u,out.s,out.v,state),
-              RSVD::BlockOrthogonalityFailure);
-    EXPECT_EQ(k,0);
-    out.expect_unchanged();
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsOnBasisOrthogonalityFailure) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    FirstCoordinateOrth orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 2;
-    OutputSentinels out;
-    EXPECT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,out.u,out.s,out.v,state),
-              RSVD::BasisOrthogonalityFailure);
-    EXPECT_EQ(k,1);
-    out.expect_unchanged();
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsOnReorthogonalizationFailure) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false,false);
-    FailingOrth fail;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,fail,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 2;
-    OutputSentinels out;
-    EXPECT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,out.u,out.s,out.v,state),
-              RSVD::QBSubroutineFailure);
-    EXPECT_EQ(k,1);
-    out.expect_unchanged();
-}
-
-TEST(TestRSVDLinearOperator, ReturnsUsableApproximationWhenRankLimitIsReached) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    FirstCoordinateOrth orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    double *q = nullptr, *bt = nullptr;
-    ASSERT_EQ(qb.call(op,k,1,1e-8,std::sqrt(5.0),q,bt,state),3);
-    std::free(q); std::free(bt);
-    RSVD rsvd(qb,1);
-    double *u = nullptr, *s = nullptr, *v = nullptr;
-    ASSERT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,u,s,v,state),RSVD::Success);
-    ASSERT_EQ(k,1);
-    EXPECT_DOUBLE_EQ(s[0],2.0);
-    EXPECT_DOUBLE_EQ(u[0]*s[0]*v[0],2.0);
-    EXPECT_DOUBLE_EQ(u[0]*s[0]*v[1],0.0);
-    EXPECT_DOUBLE_EQ(u[1]*s[0]*v[0],0.0);
-    EXPECT_DOUBLE_EQ(u[1]*s[0]*v[1],0.0);
-    std::free(u); std::free(s); std::free(v);
-}
-
-TEST(TestRSVDLinearOperator, ReturnsUsablePrefixWhenQBErrorEstimateGrows) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    CyclingCoordinateOrth orth;
-    ScaledOrth unstable_orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,unstable_orth,false,false);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 2;
-    double *q = nullptr, *bt = nullptr;
-    // The first block is e_1. An unstable reorthogonalization scales e_2 by
-    // four, making the error estimate grow; QB must retain the first block.
-    ASSERT_EQ(qb.call(op,k,1,1e-8,std::sqrt(5.0),q,bt,state),2);
-    ASSERT_EQ(k,1);
-    std::free(q); std::free(bt);
-    k = 2;
-    RSVD rsvd(qb,1);
-    double *u = nullptr, *s = nullptr, *v = nullptr;
-    ASSERT_EQ(rsvd.call(op,std::sqrt(5.0),k,1e-8,u,s,v,state),RSVD::Success);
-    ASSERT_EQ(k,1);
-    EXPECT_DOUBLE_EQ(s[0],2.0);
-    EXPECT_DOUBLE_EQ(u[0]*s[0]*v[0],2.0);
-    EXPECT_DOUBLE_EQ(u[0]*s[0]*v[1],0.0);
-    EXPECT_DOUBLE_EQ(u[1]*s[0]*v[0],0.0);
-    EXPECT_DOUBLE_EQ(u[1]*s[0]*v[1],0.0);
-    std::free(u); std::free(s); std::free(v);
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsOnInvalidUse) {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false,false);
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    OutputSentinels out;
-    EXPECT_THROW(rsvd.call(op,0.0,k,1e-8,out.u,out.s,out.v,state),RandLAPACK::Error);
-    EXPECT_THROW(rsvd.call(op,1.0,k,-1.0,out.u,out.s,out.v,state),RandLAPACK::Error);
-    EXPECT_THROW(rsvd.call(op,1.0,k,std::numeric_limits<double>::quiet_NaN(),
-                           out.u,out.s,out.v,state),RandLAPACK::Error);
-    OtherQB other_qb;
-    RSVD unsupported(other_qb,1);
-    EXPECT_THROW(unsupported.call(op,1.0,k,1e-8,out.u,out.s,out.v,state),RandLAPACK::Error);
-    out.expect_unchanged();
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsAndPropagatesOperatorException) {
-    ThrowingOperator op;
-    RandLAPACK::HQRQ<double> orth(false,false);
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    OutputSentinels out;
-    EXPECT_THROW(rsvd.call(op,1.0,k,1e-8,out.u,out.s,out.v,state),OperatorFailure);
-    out.expect_unchanged();
-}
-
-template <typename Exception>
-void check_component_exception() {
-    double a[] = {2, 0, 0, 1};
-    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
-    ThrowingOrth<Exception> orth;
-    RandLAPACK::RS<double,RNG> rs(orth,0,1,false,false);
-    RandLAPACK::RF<double,RNG> rf(rs,orth,false,false);
-    RandLAPACK::QB<double,RNG> qb(rf,orth,false,true);
-    RSVD rsvd(qb,1);
-    auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = 1;
-    OutputSentinels out;
-    EXPECT_THROW(rsvd.call(op,std::sqrt(5.0),k,1e-8,out.u,out.s,out.v,state),Exception);
-    out.expect_unchanged();
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsAndPropagatesAllocationException) {
-    check_component_exception<std::bad_alloc>();
-}
-
-TEST(TestRSVDLinearOperator, PreservesOutputsAndPropagatesLAPACKException) {
-    check_component_exception<lapack::Error>();
-}
-
-namespace {
 // A = diag(r, r-1, ..., 1, 0, ..., 0), an exactly rank-r n x n matrix; returns ||A||_F.
 double diagonal_low_rank(int64_t n, int64_t r, std::vector<double>& a) {
     a.assign(n * n, 0.0);
@@ -390,7 +120,238 @@ double max_reconstruction_error(int64_t n, int64_t k, const std::vector<double>&
         }
     return err;
 }
+
+void expect_empty_factors(const RSVD& rsvd) {
+    EXPECT_EQ(rsvd.info().rank, 0);
+    EXPECT_EQ(rsvd.U().cols, 0);
+    EXPECT_EQ(rsvd.S().rows, 0);
+    EXPECT_EQ(rsvd.V().cols, 0);
+}
 } // namespace
+
+TEST(TestRSVDLinearOperator, SparseFloat) { check_sparse_rsvd<float>(); }
+TEST(TestRSVDLinearOperator, SparseDouble) { check_sparse_rsvd<double>(); }
+
+// Explicit deflation needs dense storage; a value outside an enum is rejected, before any allocation.
+TEST(TestRSVDLinearOperator, RejectsUnsupportedOptions) {
+    double a[] = {2, 0, 0, 1};
+    RandBLAS::sparse_data::CSCMatrix<double> csc(2, 2);
+    RandBLAS::sparse_data::csc::dense_to_csc<double>(Layout::ColMajor, a, 0.0, csc);
+    RandLAPACK::linops::SparseLinOp<decltype(csc)> sparse(2, 2, csc);
+    auto state = RandBLAS::RNGState<RNG>();
+    RSVD rsvd(hqr_options<double>(0, 1, 1e-8, false));
+    rsvd.options().qb.deflation = RandLAPACK::Deflation::explicit_copy;
+    EXPECT_THROW((void) rsvd.call(sparse, std::sqrt(5.0), 1, state), RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.workspace_size(sparse, 1), RandLAPACK::Error);
+    RandLAPACK::linops::DenseLinOp<double> row_major(2, 2, a, 2, Layout::RowMajor);
+    EXPECT_THROW((void) rsvd.call(row_major, std::sqrt(5.0), 1, state), RandLAPACK::Error);
+
+    rsvd.options() = hqr_options<double>(0, 1, 1e-8, false);
+    rsvd.options().qb.deflation = static_cast<RandLAPACK::Deflation>(7);
+    EXPECT_THROW((void) rsvd.call(2, 2, a, 2, 1, state), RandLAPACK::Error);
+    rsvd.options() = hqr_options<double>(0, 1, 1e-8, false);
+    rsvd.options().qb.orth = static_cast<RandLAPACK::OrthMethod>(7);
+    EXPECT_THROW((void) rsvd.call(2, 2, a, 2, 1, state), RandLAPACK::Error);
+    rsvd.options() = hqr_options<double>(0, 1, 1e-8, false);
+    rsvd.options().qb.rf.orth = static_cast<RandLAPACK::OrthMethod>(7);
+    EXPECT_THROW((void) rsvd.call(2, 2, a, 2, 1, state), RandLAPACK::Error);
+    rsvd.options() = hqr_options<double>(0, 1, 1e-8, false);
+    rsvd.options().qb.rf.rs.stab = static_cast<RandLAPACK::StabMethod>(7);
+    EXPECT_THROW((void) rsvd.call(2, 2, a, 2, 1, state), RandLAPACK::Error);
+    EXPECT_EQ(rsvd.workspace_bytes(), 0u);
+}
+
+// A zero operator with a positive norm makes the range finder's CholQR meet a zero Gram, so QB fails on its
+// first block and GESDD is never reached.
+TEST(TestRSVDLinearOperator, ReturnsRangeFinderFailureWithoutCallingSVD) {
+    double a[] = {0, 0, 0, 0};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    auto o = hqr_options<double>(0, 1, 1e-8, false);
+    o.qb.rf.orth = RandLAPACK::OrthMethod::cholqr;
+    RSVD rsvd(o);
+    bool svd_reached = false;
+    FaultHook hook([&](const char* name) { svd_reached |= std::string(name) == "rsvd.gesdd"; return false; });
+    auto state = RandBLAS::RNGState<RNG>();
+    EXPECT_EQ(rsvd.call(op,1.0,1,state),Status::CholeskyFailure);
+    EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::range_finder);
+    EXPECT_EQ(rsvd.info().qb.rank, 0);
+    EXPECT_FALSE(svd_reached);
+    expect_empty_factors(rsvd);
+}
+
+TEST(TestRSVDLinearOperator, RejectsInvalidInputsBeforeAllocating) {
+    double a[] = {2, 0, 0, 1};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    RSVD rsvd(hqr_options<double>(0, 1, 1e-8, false));
+    auto state = RandBLAS::RNGState<RNG>();
+    EXPECT_THROW((void) rsvd.call(op,1.0,0,state), RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.call(op,1.0,3,state), RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.call(op,0.0,1,state), RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.call(op,std::numeric_limits<double>::infinity(),1,state), RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.call(2,2,a,2,3,state), RandLAPACK::Error);        // k > min(m, n)
+    EXPECT_THROW((void) rsvd.call(2,2,a,1,1,state), RandLAPACK::Error);        // lda < m
+    EXPECT_THROW((void) rsvd.call(2,2,nullptr,2,1,state), RandLAPACK::Error);
+    rsvd.options().qb.block_size = 0;
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state), RandLAPACK::Error);
+    rsvd.options().qb.block_size = 1;
+    rsvd.options().qb.rf.rs.passes_per_stab = 0;
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state), RandLAPACK::Error);
+    rsvd.options().qb.rf.rs.passes_per_stab = 1;
+    rsvd.options().qb.rf.rs.passes = -1;
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state), RandLAPACK::Error);
+    rsvd.options().qb.rf.rs.passes = 0;
+    rsvd.options().qb.tol = -1.0;
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state), RandLAPACK::Error);
+    rsvd.options().qb.tol = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state), RandLAPACK::Error);
+    EXPECT_EQ(rsvd.workspace_bytes(), 0u);
+    expect_empty_factors(rsvd);
+}
+
+// Calls rsvd on A = diag(2, 1) through the operator entry point (path 0) or the dense one (path 1).
+Status call_diag(RSVD& rsvd, int path, int64_t k) {
+    static double a[] = {2, 0, 0, 1};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    auto state = RandBLAS::RNGState<RNG>();
+    return path == 0 ? rsvd.call(op,std::sqrt(5.0),k,state) : rsvd.call(2,2,a,2,k,state);
+}
+
+TEST(TestRSVDLinearOperator, ReportsBlockOrthogonalityFailure) {
+    for (int path : {0, 1}) {
+        RSVD rsvd(hqr_options<double>(0, 1, 1e-8, true));
+        FaultHook hook([](const char* name) { return std::string(name) == "qb.block_orthogonality"; });
+        EXPECT_EQ(call_diag(rsvd, path, 1), Status::OrthogonalizationFailure);
+        EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::block_orthogonality);
+        EXPECT_EQ(rsvd.info().qb.rank, 0);
+        expect_empty_factors(rsvd);
+    }
+}
+
+// The check fails on the second block, so QB keeps the first.
+TEST(TestRSVDLinearOperator, ReportsBasisOrthogonalityFailure) {
+    for (int path : {0, 1}) {
+        RSVD rsvd(hqr_options<double>(0, 1, 1e-8, true));
+        int queries = 0;
+        FaultHook hook([&](const char* name) { return std::string(name) == "qb.basis_orthogonality" && ++queries == 2; });
+        EXPECT_EQ(call_diag(rsvd, path, 2), Status::OrthogonalizationFailure);
+        EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::basis_orthogonality);
+        EXPECT_EQ(rsvd.info().qb.rank, 1);
+        expect_empty_factors(rsvd);
+    }
+}
+
+// Dense QB used to discard this status and continue with an unorthonormalized block.
+TEST(TestRSVDLinearOperator, ReportsReorthogonalizationFailure) {
+    for (int path : {0, 1}) {
+        RSVD rsvd(hqr_options<double>(0, 1, 1e-8, true));
+        FaultHook hook([](const char* name) { return std::string(name) == "qb.reorthogonalization"; });
+        EXPECT_EQ(call_diag(rsvd, path, 2), Status::CholeskyFailure);
+        EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::reorthogonalization);
+        EXPECT_EQ(rsvd.info().qb.rank, 1);
+        expect_empty_factors(rsvd);
+    }
+}
+
+TEST(TestRSVDLinearOperator, ReportsSVDNonconvergence) {
+    for (int path : {0, 1}) {
+        RSVD rsvd(hqr_options<double>(2, 1, 1e-8, false));
+        FaultHook hook([](const char* name) { return std::string(name) == "rsvd.gesdd"; });
+        EXPECT_EQ(call_diag(rsvd, path, 2), Status::NotConverged);
+        EXPECT_GT(rsvd.info().svd_info, 0);
+        EXPECT_EQ(rsvd.info().qb.rank, 2);
+        expect_empty_factors(rsvd);
+    }
+}
+
+// k = 1 on a rank-two matrix: QB stops at the rank limit with a usable rank-one factorization.
+TEST(TestRSVDLinearOperator, ReturnsUsableApproximationWhenRankLimitIsReached) {
+    double a[] = {2, 0, 0, 1};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    RSVD rsvd(hqr_options<double>(20, 1, 1e-8, true));
+    auto state = RandBLAS::RNGState<RNG>();
+    ASSERT_EQ(rsvd.call(op,std::sqrt(5.0),1,state),Status::Success);
+    EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::rank_limit);
+    ASSERT_EQ(rsvd.info().rank,1);
+    const double *u = rsvd.U().data, *s = rsvd.S().data, *v = rsvd.V().data;
+    EXPECT_NEAR(s[0],2.0,1e-10);
+    EXPECT_NEAR(u[0]*s[0]*v[0],2.0,1e-10);
+    EXPECT_NEAR(u[0]*s[0]*v[1],0.0,1e-5);
+    EXPECT_NEAR(u[1]*s[0]*v[0],0.0,1e-5);
+    EXPECT_NEAR(u[1]*s[0]*v[1],0.0,1e-10);
+}
+
+// With ||A||_F understated as 1 for A = diag(2, 1), the estimate after one block is sqrt(||B_1||^2 - 1) <=
+// sqrt(3) and after two it is sqrt(5 - 1) = 2: the estimate grows, and QB keeps the first block, which twenty
+// power passes align with e_1.
+TEST(TestRSVDLinearOperator, ReturnsUsablePrefixWhenQBErrorEstimateGrows) {
+    double a[] = {2, 0, 0, 1};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    QB qb(hqr_options<double>(20, 1, 1e-8, false).qb);
+    auto state = RandBLAS::RNGState<RNG>();
+    ASSERT_EQ(qb.call(op,1.0,2,state),Status::Success);
+    EXPECT_EQ(qb.info().stop_reason, QBStop::error_grew);
+    ASSERT_EQ(qb.info().rank,1);
+    EXPECT_EQ(qb.Q().cols, 1);
+    RSVD rsvd(hqr_options<double>(20, 1, 1e-8, false));
+    ASSERT_EQ(rsvd.call(op,1.0,2,state),Status::Success);
+    EXPECT_EQ(rsvd.info().qb.stop_reason, QBStop::error_grew);
+    ASSERT_EQ(rsvd.info().rank,1);
+    const double *u = rsvd.U().data, *s = rsvd.S().data, *v = rsvd.V().data;
+    EXPECT_NEAR(s[0],2.0,1e-10);
+    EXPECT_NEAR(u[0]*s[0]*v[0],2.0,1e-10);
+    EXPECT_NEAR(u[0]*s[0]*v[1],0.0,1e-5);
+    EXPECT_NEAR(u[1]*s[0]*v[0],0.0,1e-5);
+    EXPECT_NEAR(u[1]*s[0]*v[1],0.0,1e-10);
+}
+
+// Invalid arguments throw before the previous call's factors are touched.
+TEST(TestRSVDLinearOperator, PreservesFactorsOnInvalidUse) {
+    double a[] = {2, 0, 0, 1};
+    RandLAPACK::linops::DenseLinOp<double> op(2,2,a,2,Layout::ColMajor);
+    RSVD rsvd(hqr_options<double>(2, 1, 1e-8, true));
+    auto state = RandBLAS::RNGState<RNG>();
+    ASSERT_EQ(rsvd.call(op,std::sqrt(5.0),2,state),Status::Success);
+    const std::vector<double> s(rsvd.S().data, rsvd.S().data + 2);
+    const double* data = rsvd.S().data;
+    EXPECT_THROW((void) rsvd.call(op,0.0,1,state),RandLAPACK::Error);
+    EXPECT_THROW((void) rsvd.call(2,2,a,1,1,state),RandLAPACK::Error);       // lda < m
+    EXPECT_THROW((void) rsvd.call(2,2,nullptr,2,1,state),RandLAPACK::Error);
+    rsvd.options().qb.tol = -1.0;
+    EXPECT_THROW((void) rsvd.call(op,1.0,1,state),RandLAPACK::Error);
+    EXPECT_EQ(rsvd.info().rank, 2);
+    EXPECT_EQ(rsvd.S().data, data);
+    EXPECT_TRUE(std::equal(s.begin(), s.end(), rsvd.S().data));
+}
+
+// An exception from the operator, or one standing in for an allocation or LAPACK failure, leaves after the
+// factors have grown; it propagates unchanged, nothing leaks (ASan), and the object stays usable.
+template <typename Exception>
+void check_exception_mid_call() {
+    constexpr int64_t n = 30, rank = 5;
+    std::vector<double> a;
+    const double norm = diagonal_low_rank(n, rank, a);
+    for (int64_t throw_at : {1, 4, 9}) {
+        ThrowingOperator<Exception> op(n, n, a.data(), throw_at);
+        RSVD rsvd(hqr_options<double>(1, 1, 1e-6, true));
+        auto state = RandBLAS::RNGState<RNG>();
+        EXPECT_THROW((void) rsvd.call(op, norm, n, state), Exception);
+        RandLAPACK::linops::DenseLinOp<double> dense(n, n, a.data(), n, Layout::ColMajor);
+        ASSERT_EQ(rsvd.call(dense, norm, n, state), Status::Success);
+        EXPECT_EQ(rsvd.info().rank, rank);
+    }
+}
+
+TEST(TestRSVDLinearOperator, PropagatesOperatorExceptionAndStaysUsable) {
+    check_exception_mid_call<OperatorFailure>();
+}
+
+TEST(TestRSVDLinearOperator, PropagatesAllocationExceptionAndStaysUsable) {
+    check_exception_mid_call<std::bad_alloc>();
+}
+
+TEST(TestRSVDLinearOperator, PropagatesLAPACKExceptionAndStaysUsable) {
+    check_exception_mid_call<lapack::Error>();
+}
 
 // QB's storage follows the rank it reaches, not the rank bound it is given.
 TEST(TestQBLinearOperator, StorageScalesWithTheReachedRank) {
@@ -398,18 +359,14 @@ TEST(TestQBLinearOperator, StorageScalesWithTheReachedRank) {
     std::vector<double> a;
     const double norm = diagonal_low_rank(n, rank, a);
     RandLAPACK::linops::DenseLinOp<double> op(n, n, a.data(), n, Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false, false);
-    RandLAPACK::RS<double,RNG> rs(orth, 1, 1, false, false);
-    RandLAPACK::RF<double,RNG> rf(rs, orth, false, false);
-    RandLAPACK::QB<double,RNG> qb(rf, orth, false, true);
+    QB qb(hqr_options<double>(1, block, 1e-6, true).qb);
     auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = n;
-    double *q = nullptr, *bt = nullptr;
-    ASSERT_EQ(qb.call(op, k, block, 1e-6, norm, q, bt, state), 0);
+    ASSERT_EQ(qb.call(op, norm, n, state), Status::Success);
+    const int64_t k = qb.info().rank;
     EXPECT_EQ(k, rank);
-    EXPECT_LE(qb.result_capacity, std::max(block, 2 * k));
-    EXPECT_LT(max_reconstruction_error(n, k, a, q, bt), 1e-10);
-    std::free(q); std::free(bt);
+    EXPECT_EQ(qb.info().stop_reason, QBStop::tol_reached);
+    EXPECT_LE(qb.result_capacity(), std::max(block, 2 * k));
+    EXPECT_LT(max_reconstruction_error(n, k, a, qb.Q().data, qb.BT().data), 1e-10);
 }
 
 // One-column blocks grow the storage to 1, 2 and 4 columns; the fourth block fits without growing.
@@ -418,18 +375,13 @@ TEST(TestQBLinearOperator, AcceptsBlocksAcrossCapacityDoublings) {
     std::vector<double> a;
     const double norm = diagonal_low_rank(n, rank, a);
     RandLAPACK::linops::DenseLinOp<double> op(n, n, a.data(), n, Layout::ColMajor);
-    RandLAPACK::HQRQ<double> orth(false, false);
-    RandLAPACK::RS<double,RNG> rs(orth, 2, 1, false, false);
-    RandLAPACK::RF<double,RNG> rf(rs, orth, false, false);
-    RandLAPACK::QB<double,RNG> qb(rf, orth, false, true);
+    QB qb(hqr_options<double>(2, 1, 1e-6, true).qb);
     auto state = RandBLAS::RNGState<RNG>();
-    int64_t k = n;
-    double *q = nullptr, *bt = nullptr;
-    ASSERT_EQ(qb.call(op, k, 1, 1e-6, norm, q, bt, state), 0);
+    ASSERT_EQ(qb.call(op, norm, n, state), Status::Success);
+    const int64_t k = qb.info().rank;
     EXPECT_EQ(k, rank);
-    EXPECT_EQ(qb.result_capacity, 4);
-    EXPECT_LT(max_reconstruction_error(n, k, a, q, bt), 1e-10);
-    std::free(q); std::free(bt);
+    EXPECT_EQ(qb.result_capacity(), 4);
+    EXPECT_LT(max_reconstruction_error(n, k, a, qb.Q().data, qb.BT().data), 1e-10);
 }
 
 // Operator QB deflates through borrowed views of its growing factors; on a matrix whose spectrum decays it
@@ -450,25 +402,20 @@ TEST(TestQBLinearOperator, MatchesDenseQBOnADecayingSpectrum) {
                    -1.0, q, m, bt, n, 1.0, r.data(), m);
         return lapack::lange(lapack::Norm::Fro, m, n, r.data(), m) / norm;
     };
-    RandLAPACK::HQRQ<double> orth(false, false);
-    RandLAPACK::RS<double,RNG> rs(orth, 1, 1, false, false);
-    RandLAPACK::RF<double,RNG> rf(rs, orth, false, false);
-    RandLAPACK::QB<double,RNG> qb(rf, orth, false, true);
+    QB qb(hqr_options<double>(1, block, 1e-6, true).qb);
 
     RandLAPACK::linops::DenseLinOp<double> op(m, n, a.data(), m, Layout::ColMajor);
     auto state = RandBLAS::RNGState<RNG>(3);
-    int64_t k_op = n;
-    double *q_op = nullptr, *bt_op = nullptr;
-    ASSERT_EQ(qb.call(op, k_op, block, 1e-6, norm, q_op, bt_op, state), 0);
+    ASSERT_EQ(qb.call(op, norm, n, state), Status::Success);
+    const int64_t k_op = qb.info().rank;
+    const std::vector<double> q_op(qb.Q().data, qb.Q().data + m * k_op);
+    const std::vector<double> bt_op(qb.BT().data, qb.BT().data + n * k_op);
 
-    std::vector<double> a_dense(a);
     state = RandBLAS::RNGState<RNG>(3);
-    int64_t k_dense = n;
-    double *q_dense = nullptr, *bt_dense = nullptr;
-    ASSERT_EQ(qb.call(m, n, a_dense.data(), k_dense, block, 1e-6, q_dense, bt_dense, state), 0);
+    ASSERT_EQ(qb.call(m, n, a.data(), m, n, state), Status::Success);
+    const int64_t k_dense = qb.info().rank;
 
     EXPECT_LE(std::abs(k_op - k_dense), block);
-    EXPECT_LT(relative_error(k_op, q_op, bt_op), 1e-5);
-    EXPECT_LT(relative_error(k_dense, q_dense, bt_dense), 1e-5);
-    std::free(q_op); std::free(bt_op); std::free(q_dense); std::free(bt_dense);
+    EXPECT_LT(relative_error(k_op, q_op.data(), bt_op.data()), 1e-5);
+    EXPECT_LT(relative_error(k_dense, qb.Q().data, qb.BT().data), 1e-5);
 }

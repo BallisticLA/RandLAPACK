@@ -25,7 +25,7 @@ namespace RandLAPACK::linops {
 /// vectors can have zero residual. Callers must check those properties separately
 /// when interpreting the residual as evidence for an SVD.
 template <typename T, LinearOperator GLO>
-T svd_residual(GLO& A, T* U, T* V, T* Sigma, int64_t k) {
+T svd_residual(GLO& A, const T* U, const T* V, const T* Sigma, int64_t k) {
     // Sigma is descending, so a positive last entry implies all entries are
     // positive. Check k first to avoid accessing Sigma[-1] for an empty set.
     if (k < 1 || Sigma[k - 1] <= T(0))
@@ -85,7 +85,7 @@ struct SvdResidualTriple {
 };
 
 template <typename T, LinearOperator GLO>
-SvdResidualTriple<T> svd_residual_all(GLO& A, T* U, T* V, T* Sigma, int64_t k) {
+SvdResidualTriple<T> svd_residual_all(GLO& A, const T* U, const T* V, const T* Sigma, int64_t k) {
     const T inf = std::numeric_limits<T>::infinity();
     if (k < 1 || Sigma[k - 1] <= T(0))
         return SvdResidualTriple<T>{inf, inf, inf};
@@ -138,7 +138,7 @@ SvdResidualTriple<T> svd_residual_all(GLO& A, T* U, T* V, T* Sigma, int64_t k) {
 /// preservation of inputs follow svd_residual; Sigma need not be sorted here.
 /// The output buffer must not overlap the inputs.
 template <typename T, LinearOperator GLO>
-void svd_residual_per_triplet(GLO& A, T* U, T* V, T* Sigma, int64_t k, T* res_out) {
+void svd_residual_per_triplet(GLO& A, const T* U, const T* V, const T* Sigma, int64_t k, T* res_out) {
     if (k < 1)
         return;
 
@@ -181,7 +181,7 @@ void svd_residual_per_triplet(GLO& A, T* U, T* V, T* Sigma, int64_t k, T* res_ou
 /// independence, or genuine spectral content. Duplicate triplets and zero-vector
 /// pairs with positive Sigma can pass. See svd_residual_per_triplet for inputs.
 template <typename T, LinearOperator GLO>
-int64_t svd_triplets_certified(GLO& A, T* U, T* V, T* Sigma, int64_t k, T tol) {
+int64_t svd_triplets_certified(GLO& A, const T* U, const T* V, const T* Sigma, int64_t k, T tol) {
     if (k < 1)
         return 0;
     auto res = std::make_unique<T[]>(k);
