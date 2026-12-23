@@ -16,7 +16,7 @@ except pull requests into the `cqrrp-gpu-benchmarking` branch:
 An eighth, **gpu-tests**, runs on one of two self-hosted GB10 runners.
 Pushes to `main` go to `spark-1ac0-gb10`. A repository admin can use
 "Run workflow" from `main` to test a pull request or commit on
-`pbody-gb10` at ICSI. Pull requests never start this workflow
+`pbody-gb10` at ICSI. Pull requests request approval to test their head on pbody
 ([GPU lanes](#gpu-lanes-and-the-self-hosted-runners)).
 
 Each operating system is thus covered by two workflows, a core one and the
@@ -36,8 +36,9 @@ installer one.
 | dependency-pins | `pins` | ubuntu-latest | `installers/dependency-pins.env`: each commit exists at its URL, a non-empty tag points at its commit, and the pins match the RandBLAS submodule's | no |
 | gpu-tests | `authorize` | ubuntu-latest | For a manual run: fails unless the person who started it is a repository admin and ran it from `main`. Resolves the commit to test (the pull request's head, the commit given, or `main`'s head) and whether it may write the dependency cache (only a commit that `main` contains) | no |
 | gpu-tests | `spark-tests` | self-hosted `spark-1ac0-gb10`, inside Agentbox | Push to `main` only. Waits for the host to report an idle GPU, then builds and runs the sm_121 tests with CUDA and OpenBLAS | no |
-| gpu-tests | `gpu-idle` | self-hosted `pbody-gb10`, on the host | Manual runs only. Waits up to 20 minutes until no process holds the GPU; if one still does, the GPU tests are skipped with a warning | no |
-| gpu-tests | `gpu-tests` | self-hosted `pbody-gb10`; the job starts a container `nvidia/cuda:13.0.3-devel-ubuntu24.04` with `--gpus all` | Manual runs only. GPU tests built for sm_121 (GB10) against OpenBLAS and run: `ctest -L gpu -LE exclusive`, then `ctest -L exclusive` | no |
+| gpu-tests | `approve-pr` | ubuntu-latest | Waits for a required reviewer of the `gpu-pr` environment before any PR job can use pbody | no |
+| gpu-tests | `gpu-idle` | self-hosted `pbody-gb10`, on the host | Approved PRs and manual runs. Waits up to 20 minutes until no process holds the GPU; if one still does, the GPU tests are skipped with a warning | no |
+| gpu-tests | `gpu-tests` | self-hosted `pbody-gb10`; the job starts a container `nvidia/cuda:13.0.3-devel-ubuntu24.04` with `--gpus all` | Approved PRs and manual runs. GPU tests built for sm_121 (GB10) against OpenBLAS and run: `ctest -L gpu -LE exclusive`, then `ctest -L exclusive` | no |
 | install-script | `install-linux` | ubuntu-latest | `install.sh`: fresh install, idempotent re-run, dependency-discovery path | **yes** |
 | install-script | `install-linux-openblas64` | ubuntu-latest | `install.sh --blas=openblas` with Debian/Ubuntu's `libopenblas64` as the only OpenBLAS: BLAS++ must come out ILP64 and link `libopenblas64`, then the test suite | no |
 | install-script | `install-macos` | macos-latest | `install.sh`: fresh install (default = Accelerate new interface, ILP64, no Homebrew BLAS), idempotent re-run, an explicit `--blas-int=ilp64` re-run | **yes** |
@@ -58,8 +59,8 @@ installer one.
   was split out of the required `install-macos`, so it is the first
   candidate.
 - `cuda-compile` is new and not required yet; it is a candidate on the same
-  terms. The gpu-tests jobs cannot be required because pull requests
-  do not trigger them.
+  terms. Keep GPU execution optional so a PR can merge without reserving
+  a GPU or waiting for environment approval.
 
 ## Reproducing CI locally
 
@@ -113,8 +114,8 @@ installer one.
   request twice: same SHA, same result, double the minutes. A branch with an
   open pull request is covered by the `pull_request` event, and `main` still
   gets a run of its own. A branch with no pull request open gets CI on demand
-  through `workflow_dispatch`. gpu-tests is the exception: it runs on pushes
-  to `main` and when an admin starts it
+  through `workflow_dispatch`. GPU testing on a pull request also needs a
+  maintainer to approve the run
   ([GPU lanes](#gpu-lanes-and-the-self-hosted-runners)).
 - **`concurrency` supersedes in-flight runs, for pull requests only.**
   Pushing a fix cancels the previous run instead of leaving it going to
@@ -159,15 +160,27 @@ installer one.
   GPU. **gpu-tests** uses the same script, `.github/scripts/cuda-ci.sh`, on
   one of two DGX Sparks (NVIDIA GB10, compute capability 12.1, ARM64).
     - A push to `main` tests the pushed commit on `spark-1ac0-gb10`.
+    - For a pull request, open **Checks**, follow the **gpu-tests** run
+      and choose **Review deployments**. Review the head SHA shown on
+      the approval job, especially any workflow changes. Select **gpu-pr**
+      and **Approve and deploy** to test that head on pbody. This approves
+      a test run only. The result appears on the PR under `gpu-tests`.
+      A new push cancels the earlier run and requests approval again.
+      Without approval, no self-hosted job in this workflow starts for the PR.
+    - In **Settings → Environments → gpu-pr**, keep required reviewers
+      enabled and admin bypass disabled. One listed reviewer can approve.
+      Keep this environment free of secrets. Set it up before enabling
+      the workflow in another repository. An automatically created
+      environment has no approval rules.
     - For a manual run, choose Actions, gpu-tests, "Run workflow" from
       `main`. Set `target` to a pull request number (its current head), a
       full commit SHA, or leave it empty for `main`'s head. All three run
       on `pbody-gb10` at ICSI. The GitHub-hosted `authorize` job checks
       that the person starting or re-running a manual run is a repository
-      admin and that the workflow comes from `main`. No pull request
-      triggers gpu-tests, including one from a fork.
-- **One GPU run at a time.** Both runners share a concurrency group. A new
-  run waits and only the newest waiting run is kept. Each runner waits up
+      admin and that the workflow comes from `main`.
+- **One GPU run at a time.** Both test jobs share a concurrency group.
+  Waiting for PR review holds no GPU slot. Only the newest pending test
+  job is kept. Each runner waits up
   to 20 minutes before checkout for an idle GPU. If it cannot confirm that
   the GPU is free, the workflow skips the tests with a warning. Re-run later.
     - On `spark-1ac0-gb10` the `spark-tests` job checks the read-only
@@ -214,7 +227,8 @@ installer one.
   which would hand the host to the code under test. The job's last step
   (`if: always()`) removes the container and the checkout.
 - **Both runners trust workflow files.** The commands come from the event's
-  ref. The routing and admin checks above apply to `main`'s `gpu-tests.yaml`.
+  ref. A PR can change or remove its own environment gate. The fork
+  workflow review below is separate from approving GPU use.
   Review who can target either runner, especially the persistent container:
     - Fork pull requests: a fork's pull request runs its own workflow files,
       and could target either runner by label. Workflow runs for pull
@@ -230,7 +244,7 @@ installer one.
   directory `~/actions-runner/_work`), and kept running across logouts and
   reboots by the systemd user service `actions-runner-randlapack` (lingering
   is enabled for the account; no root needed). It updates itself. To stop it
-  for a while: `systemctl --user stop actions-runner-randlapack` (manual
+  for a while: `systemctl --user stop actions-runner-randlapack` (approved PRs and manual
   runs then wait in the queue; cancel them in the Actions tab). To register it
   again, for example after it was removed on GitHub:
 

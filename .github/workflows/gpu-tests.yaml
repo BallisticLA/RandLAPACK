@@ -1,8 +1,8 @@
 name: gpu-tests
-# Pushes to main run on the persistent Spark. Admin dispatches from main,
-# including pull request heads, run only on pbody in disposable containers.
-# Pull requests never trigger this workflow. See docs/CI.md.
+# Only main pushes use the persistent Spark. Reviewed PRs and manual runs
+# use disposable containers on pbody. See docs/CI.md for the approval policy.
 on:
+  pull_request:
   push:
     branches:
       - main
@@ -13,10 +13,11 @@ on:
         required: false
         default: ""
 
-# One GPU run at a time. Of several waiting runs only the newest is kept.
+# Waiting for a reviewer must not hold the GPU queue. Supersede only
+# older runs for this PR. The test jobs share a lock after approval.
 concurrency:
-  group: gpu-tests-gb10
-  cancel-in-progress: false
+  group: gpu-workflow-${{ github.event.pull_request.number || 'trusted' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -52,8 +53,14 @@ jobs:
           REF: ${{ github.ref }}
           ACTOR: ${{ github.triggering_actor }}
           TARGET: ${{ inputs.target }}
-          SHA: ${{ github.sha }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          if [[ "$EVENT" == pull_request ]]; then
+            echo "Requesting GPU approval for PR head $SHA."
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "cache=ro" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "$EVENT" == workflow_dispatch ]]; then
             if [[ "$REF" != refs/heads/main ]]; then
               echo "::error::Run this workflow from main (it ran from $REF), so that main's copy of it decides what runs on the self-hosted runner."
@@ -83,12 +90,28 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "cache=$cache" >> "$GITHUB_OUTPUT"
 
+  # GitHub checks the environment before starting this job. No PR code
+  # runs here. A new head gets its own run and requires a new decision.
+  approve-pr:
+    name: Approve GPU tests for ${{ github.event.pull_request.head.sha }}
+    if: github.event_name == 'pull_request'
+    needs: authorize
+    environment: gpu-pr
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - run: echo "Approved GPU testing of ${{ needs.authorize.outputs.sha }} on pbody."
+
   # Inside a container, nvidia-smi lists no processes from outside it, so this
   # check runs on the host. The log reports only how many processes hold the
   # GPU, never which: they belong to other users.
   gpu-idle:
-    if: github.event_name == 'workflow_dispatch'
-    needs: authorize
+    needs: [authorize, approve-pr]
+    if: >-
+      !cancelled() && needs.authorize.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && needs.approve-pr.result == 'success'))
     runs-on: [self-hosted, linux, ARM64, gpu, gb10]
     timeout-minutes: 25
     outputs:
@@ -128,7 +151,10 @@ jobs:
   # runs reuse; with new pins they build the dependencies afresh.
   gpu-tests:
     needs: [authorize, gpu-idle]
-    if: github.event_name == 'workflow_dispatch' && needs.gpu-idle.outputs.free == 'true'
+    if: >-
+      !cancelled() && needs.authorize.result == 'success' &&
+      needs.gpu-idle.result == 'success' && needs.gpu-idle.outputs.free == 'true'
+    concurrency: gpu-tests-gb10
     runs-on: [self-hosted, linux, ARM64, gpu, gb10]
     timeout-minutes: 90
     env:
@@ -182,6 +208,7 @@ jobs:
   spark-tests:
     needs: authorize
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency: gpu-tests-gb10
     runs-on: spark-1ac0-gb10
     timeout-minutes: 115
     env:
