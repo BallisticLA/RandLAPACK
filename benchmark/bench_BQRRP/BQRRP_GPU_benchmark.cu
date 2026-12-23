@@ -209,20 +209,20 @@ static void run_block_size_sweep(
         std::ofstream file2(*file_name_2, std::ios::out | std::ios::app);
 
         file1 << "Description: Results from the BQRRP GPU runtime breakdown benchmark, recording the time it takes to perform every subroutine in BQRRP."
-                "\nFile format: 15 data columns, each corresponding to a given BQRRP subroutine: preallocation_t_dur, qrcp_main_t_dur, copy_A_sk_t_dur, qrcp_piv_t_dur, copy_A_t_dur, piv_A_t_dur, copy_J_t_dur, updating_J_t_dur, preconditioning_t_dur, qr_tall_t_dur, q_reconstruction_t_dur, apply_transq_t_dur, sample_update_t_dur, t_rest, total_t_dur"
-                "               rows correspond to BQRRP runs with block sizes varying in a way unique for a particular run."
-                "\nInput type:"       + std::to_string(m_info.m_type) +
-                "\nInput size:"       + std::to_string(m) + " by "  + std::to_string(n) +
-                "\nAdditional parameters: Tall QR subroutine cholqr BQRRP block sizes: " + b_sz_string +
-                "\n";
-        file1.flush();
-
-        file2 << "Description: Results from the BQRRP GPU runtime breakdown benchmark, recording the time it takes to perform every subroutine in BQRRP."
-                "\nFile format: 15 data columns, each corresponding to a given BQRRP subroutine: preallocation_t_dur, qrcp_main_t_dur, copy_A_sk_t_dur, qrcp_piv_t_dur, copy_A_t_dur, piv_A_t_dur, copy_J_t_dur, updating_J_t_dur, preconditioning_t_dur, qr_tall_t_dur, q_reconstruction_t_dur, apply_transq_t_dur, sample_update_t_dur, t_rest, total_t_dur"
+                "\nFile format: 15 data columns, each the time in microseconds of a given BQRRP subroutine: preallocation_t_dur, qrcp_main_t_dur, copy_A_sk_t_dur, qrcp_piv_t_dur, copy_A_t_dur, piv_A_t_dur, copy_J_t_dur, updating_J_t_dur, preconditioning_t_dur, qr_tall_t_dur, q_reconstruction_t_dur, apply_transq_t_dur, sample_update_t_dur, t_rest, total_t_dur"
                 "               rows correspond to BQRRP runs with block sizes varying in a way unique for a particular run."
                 "\nInput type:"       + std::to_string(m_info.m_type) +
                 "\nInput size:"       + std::to_string(m) + " by "  + std::to_string(n) +
                 "\nAdditional parameters: Tall QR subroutine geqrf BQRRP block sizes: " + b_sz_string +
+                "\n";
+        file1.flush();
+
+        file2 << "Description: Results from the BQRRP GPU runtime breakdown benchmark, recording the time it takes to perform every subroutine in BQRRP."
+                "\nFile format: 15 data columns, each the time in microseconds of a given BQRRP subroutine: preallocation_t_dur, qrcp_main_t_dur, copy_A_sk_t_dur, qrcp_piv_t_dur, copy_A_t_dur, piv_A_t_dur, copy_J_t_dur, updating_J_t_dur, preconditioning_t_dur, qr_tall_t_dur, q_reconstruction_t_dur, apply_transq_t_dur, sample_update_t_dur, t_rest, total_t_dur"
+                "               rows correspond to BQRRP runs with block sizes varying in a way unique for a particular run."
+                "\nInput type:"       + std::to_string(m_info.m_type) +
+                "\nInput size:"       + std::to_string(m) + " by "  + std::to_string(n) +
+                "\nAdditional parameters: Tall QR subroutine cholqr BQRRP block sizes: " + b_sz_string +
                 "\n";
         file2.flush();
     }
@@ -231,7 +231,7 @@ static void run_block_size_sweep(
     std::ofstream file3(*file_name_3, std::ios::out | std::ios::app);
 
     file3 << "Description: Results from the BQRRP GPU speed comparison benchmark, recording the time it takes to perform BQRRP and alternative QR and QRCP factorizations."
-            "\nFile format: 3 columns, containing time for each algorithm: BQRRP+CholQR, BQRRP+QRF, QRF;"
+            "\nFile format: 3 columns, containing time in microseconds for each algorithm: BQRRP+QRF, BQRRP+CholQR, QRF;"
             "               rows correspond to BQRRP runs with block sizes varying in powers of 2 or multiples of 10"
             "\nInput type:"       + std::to_string(m_info.m_type) +
             "\nInput size:"       + std::to_string(m) + " by "  + std::to_string(n) +
@@ -245,7 +245,7 @@ static void run_block_size_sweep(
     }
     auto stop_time_all = steady_clock::now();
     long dur_time_all = duration_cast<microseconds>(stop_time_all - start_time_all).count();
-    file3 << "Total benchmark execution time:" +  std::to_string(dur_time_all) + "\n";
+    file3 << "Total benchmark execution time (us):" +  std::to_string(dur_time_all) + "\n";
     file3.flush();
 }
 
@@ -272,7 +272,7 @@ static void run_mat_size_sweep(
 
     std::ofstream file(*file_name, std::ios::out | std::ios::app);
     file << "Description: Results from the BQRRP GPU speed comparison benchmark, recording the time it takes to perform BQRRP and alternative QR and QRCP factorizations."
-            "\nFile format: 3 columns, containing time for each algorithm: BQRRP+CholQR, BQRRP+QRF, QRF;"
+            "\nFile format: 3 columns, containing time in microseconds for each algorithm: BQRRP+QRF, BQRRP+CholQR, QRF;"
             "               rows correspond to BQRRP runs with varying mat sizes, with numruns repititions of each mat size."
             "\nInput type:"       + std::to_string(m_info.m_type) +
             "\nInput size:"       + " dim start: " + m_sz_string +
