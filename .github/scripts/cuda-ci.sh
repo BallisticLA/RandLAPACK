@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Steps of the two CUDA lanes, cuda-compile (GitHub-hosted, no GPU) and
-# gpu-tests (the self-hosted GB10 runner). Both run them inside an
-# nvidia/cuda devel container, from the repository root; docs/CI.md
-# describes the lanes.
+# Shared by cuda-compile and gpu-tests. Run from the repository root in
+# the CUDA devel image or the Spark's Agentbox environment (docs/CI.md).
 #
 #   cuda-ci.sh deps <cuda-archs> <prefix>
 #       Build BLAS++ and LAPACK++ with CUDA at the commits in
@@ -22,6 +20,7 @@
 #   cuda-ci.sh test <build-root>
 #       Run the tests labelled gpu, then the ones labelled exclusive.
 set -euo pipefail
+export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 
 die() { printf '::error::%s\n' "$*" >&2; exit 1; }
 
@@ -72,7 +71,7 @@ cmd_deps() {  # <cuda-archs> <prefix>
         -Dgpu_backend=cuda \
         -DCMAKE_CUDA_ARCHITECTURES="$archs" \
         -Dbuild_tests=OFF
-    cmake --build "$scratch/blaspp-build" -j "$(nproc)" --target install
+    cmake --build "$scratch/blaspp-build" --target install
 
     bash "$PINS_SCRIPT" fetch "$LAPACKPP_URL" "$LAPACKPP_REF" "$scratch/lapackpp"
     cmake -S "$scratch/lapackpp" -B "$scratch/lapackpp-build" \
@@ -81,7 +80,7 @@ cmd_deps() {  # <cuda-archs> <prefix>
         -Dblaspp_DIR="$prefix/blaspp-install/lib/cmake/blaspp" \
         -Dgpu_backend=cuda \
         -Dbuild_tests=OFF
-    cmake --build "$scratch/lapackpp-build" -j "$(nproc)" --target install
+    cmake --build "$scratch/lapackpp-build" --target install
 
     git clone --quiet --depth 1 https://github.com/DEShawResearch/Random123.git "$scratch/Random123"
     make -C "$scratch/Random123" prefix="$prefix/Random123-install" install-include
@@ -90,11 +89,13 @@ cmd_deps() {  # <cuda-archs> <prefix>
     touch "$prefix/.complete"
 }
 
-# Gives <cache-root> back to its owner (the container runs as root), then
+# Gives <cache-root> back to its owner when running as root in Docker, then
 # deletes its entries other than <keep> and the two newest others.
 tidy_cache() {  # <cache-root> <keep>
     local root="$1" keep="$2" entry kept=0
-    chown -R "$(stat -c %u:%g "$root")" "$root"
+    if (( EUID == 0 )); then
+        chown -R "$(stat -c %u:%g "$root")" "$root"
+    fi
     while IFS= read -r entry; do
         [[ "$entry" == "$keep" ]] && continue
         if (( kept < 2 )); then
@@ -111,7 +112,7 @@ cmd_cached_deps() {  # <cuda-archs> <cache-root> <link>
     local archs="$1" root="$2" link="$3" entry
     local BLASPP_URL BLASPP_REF LAPACKPP_URL LAPACKPP_REF
     load_pins
-    : "${CUDA_VERSION:?is set by the nvidia/cuda images}"
+    : "${CUDA_VERSION:?set this to the CUDA toolkit version}"
     entry="$root/cuda$CUDA_VERSION-sm${archs//;/-}-blaspp-${BLASPP_REF:0:12}-lapackpp-${LAPACKPP_REF:0:12}-v$CACHE_REVISION"
     if [[ -f "$entry/.complete" ]]; then
         echo "Reusing the dependencies in $entry."
@@ -150,7 +151,7 @@ cmd_build() {  # <cuda-archs> <deps-prefix> <build-root> [benchmarks]
     # must not.
     grep -q '^CMAKE_CUDA_COMPILER:' "$build/CMakeCache.txt" \
         || die "CMake configured RandLAPACK without CUDA."
-    cmake --build "$build" -j "$(nproc)" --target RandLAPACK_tests_gpu RandLAPACK_tests_gpu_ptds
+    cmake --build "$build" --target RandLAPACK_tests_gpu RandLAPACK_tests_gpu_ptds
 
     if [[ "$what" == benchmarks ]]; then
         # RandLAPACK is header-only, so installing needs no build of "all"
@@ -162,7 +163,7 @@ cmd_build() {  # <cuda-archs> <deps-prefix> <build-root> [benchmarks]
             -DRandLAPACK_DIR="$root/RandLAPACK-install/lib/cmake/RandLAPACK"
         grep -q '^HAVE_CUDA:BOOL=TRUE$' "$root/benchmark-build/CMakeCache.txt" \
             || die "The benchmark build found no CUDA (or BLAS++/LAPACK++ without CUDA)."
-        cmake --build "$root/benchmark-build" -j "$(nproc)" --target BQRRP_GPU_benchmark CQRRPT_GPU_benchmark
+        cmake --build "$root/benchmark-build" --target BQRRP_GPU_benchmark CQRRPT_GPU_benchmark
     fi
 }
 

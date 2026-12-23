@@ -1,9 +1,7 @@
 name: gpu-tests
-# Runs the GPU tests on the self-hosted runner pbody-gb10, an NVIDIA DGX Spark
-# (GB10, ARM64) shared with other ICSI users; docs/CI.md describes the runner.
-# By default only for pushes to main. A repository admin can also run it on
-# any pull request or commit with "Run workflow" (workflow_dispatch, from
-# main). Pull requests never trigger it: no pull_request event is listed.
+# Pushes to main run on the persistent Spark. Admin dispatches from main,
+# including pull request heads, run only on pbody in disposable containers.
+# Pull requests never trigger this workflow. See docs/CI.md.
 on:
   push:
     branches:
@@ -31,7 +29,7 @@ permissions:
 # the code under test.
 jobs:
   # On a GitHub-hosted runner. Decides what to test and whether the run may
-  # use pbody at all: a manual run must come from a repository admin and use
+  # use a GPU: a manual run must come from a repository admin and use
   # main's copy of this file. Its output sha is the commit to test; cache is
   # rw only for a commit that main contains, so code that is not on main
   # cannot change the dependencies later runs reuse.
@@ -89,6 +87,7 @@ jobs:
   # check runs on the host. The log reports only how many processes hold the
   # GPU, never which: they belong to other users.
   gpu-idle:
+    if: github.event_name == 'workflow_dispatch'
     needs: authorize
     runs-on: [self-hosted, linux, ARM64, gpu, gb10]
     timeout-minutes: 25
@@ -129,7 +128,7 @@ jobs:
   # runs reuse; with new pins they build the dependencies afresh.
   gpu-tests:
     needs: [authorize, gpu-idle]
-    if: needs.gpu-idle.outputs.free == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.gpu-idle.outputs.free == 'true'
     runs-on: [self-hosted, linux, ARM64, gpu, gb10]
     timeout-minutes: 90
     env:
@@ -176,3 +175,77 @@ jobs:
         run: |
           docker rm -f "$CONTAINER" || true
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  # The runner itself lives inside a persistent rootless Podman container.
+  # Only main pushes may use it. Check the host's status before checkout,
+  # in the same job that will use the GPU.
+  spark-tests:
+    needs: authorize
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: spark-1ac0-gb10
+    timeout-minutes: 115
+    env:
+      CUDA_ARCHS: "121"
+      CMAKE_BUILD_PARALLEL_LEVEL: "6"
+      OMP_NUM_THREADS: "2"
+      CACHE: ${{ needs.authorize.outputs.cache }}
+    steps:
+      - name: wait for a fresh idle report from the host
+        id: wait
+        shell: python3 {0}
+        run: |
+          import os
+          import time
+
+          def idle():
+              # Read the report and its mtime from the same file even if
+              # the host replaces it while we check.
+              try:
+                  with open("/mnt/gpu-status/status", "rb") as report:
+                      state = report.read()
+                      age = time.time() - os.fstat(report.fileno()).st_mtime
+                      return state in (b"idle", b"idle\n") and 0 <= age <= 30
+              except OSError:
+                  return False
+
+          deadline = time.monotonic() + 20 * 60
+          while not idle():
+              if time.monotonic() >= deadline:
+                  msg = "GPU tests skipped after 20 minutes without a fresh idle report. Check randlapack-gpu-status.service and re-run later."
+                  print(f"::warning::{msg}")
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                      print(msg, file=summary)
+                  break
+              print("No fresh idle report from the host. Checking again in a minute.", flush=True)
+              time.sleep(60)
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("free=true", file=output)
+
+      - uses: actions/checkout@v4
+        if: steps.wait.outputs.free == 'true'
+        with:
+          ref: ${{ needs.authorize.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: build and run the GPU tests in Agentbox
+        if: steps.wait.outputs.free == 'true'
+        run: |
+          bash -lc 'devenv run cuda openblas-omp -- bash -euo pipefail' <<'SCRIPT'
+          scratch=$(mktemp -d "$RUNNER_TEMP/cuda-ci.XXXXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          export TMPDIR="$scratch"
+          CUDA_VERSION=$(jq -er .cuda.version "$CUDA_HOME/version.json")
+          export CUDA_VERSION
+          cache="$HOME/ci-cache"
+          if [[ "$CACHE" != rw ]]; then cache="$scratch/cache"; fi
+          mkdir -p "$cache"
+          bash .github/scripts/cuda-ci.sh cached-deps "$CUDA_ARCHS" "$cache" "$scratch/deps"
+          bash .github/scripts/cuda-ci.sh build "$CUDA_ARCHS" "$scratch/deps" "$scratch/build"
+          bash .github/scripts/cuda-ci.sh test "$scratch/build"
+          SCRIPT
+
+      - name: remove the checkout
+        if: always()
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
