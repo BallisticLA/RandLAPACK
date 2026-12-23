@@ -23,23 +23,17 @@ namespace RandLAPACK {
 // (Persson-Kressner / Epperly). Used by `FunNystromPP` in
 // `rl_fun_nystrom_pp.hh`.
 
-// Heap-owned workspace for `NystromEVD`. Buffers grow on demand via
-// `util::upsize`; existing contents are not preserved across calls. Kept as a
-// plain pointer-bag (not `std::vector`-of-`T`) so FunNystromPP can hold it
-// alive across many `call()` invocations at amortised allocation cost.
+// Reusable scratch. Each buffer grows independently, and swaps transfer
+// ownership and capacity together during subspace iteration.
 template <typename T>
 struct NystromEVD_workspace {
-    T* Q     = nullptr; int64_t Q_sz     = 0;   // m × k  (dense orthonormalized iterate, ping-pong partner of Y; q > 1 only, unallocated at q = 1)
-    T* Y     = nullptr; int64_t Y_sz     = 0;   // m × k  (holds Y, then Y_ν, then B)
-    T* G     = nullptr; int64_t G_sz     = 0;   // k × k  (Gram H = ΩᵀY_ν, then its Cholesky factor)
-    T* Sigma = nullptr; int64_t Sigma_sz = 0;   // k      (singular values of B)
-    T* VT_B  = nullptr; int64_t VT_B_sz  = 0;   // k × k  (gesdd VT output; unused)
-    T* tau   = nullptr; int64_t tau_sz   = 0;   // k      (geqrf reflectors; q > 1 only)
-    T* Om    = nullptr; int64_t Om_sz    = 0;   // m × k  (dense Gaussian sketch; vec_nnz = -1 only)
+    util::GrowBuffer<T> Q, Y;         // m × k iterates
+    util::GrowBuffer<T> G, VT_B;      // k × k Gram and right singular vectors
+    util::GrowBuffer<T> Sigma, tau;   // k singular values and QR reflectors
+    util::GrowBuffer<T> Om;           // m × k dense Gaussian sketch
     // Diagnostic, written by the spectral recovery, read by nobody inside the algorithm:
     // how many of the k eigenvalues went negative when the shift was removed and were
-    // clamped to zero. Purely observational, so it carries no _sz partner and needs no
-    // allocation.
+    // clamped to zero.
     int64_t clamped_eigenvalues = 0;
 
     // 11-slot timing vector (microseconds), populated when `times_enabled`.
@@ -50,16 +44,6 @@ struct NystromEVD_workspace {
     NystromEVD_workspace() = default;
     NystromEVD_workspace(const NystromEVD_workspace&) = delete;
     NystromEVD_workspace& operator=(const NystromEVD_workspace&) = delete;
-
-    ~NystromEVD_workspace() {
-        delete[] Q;
-        delete[] Y;
-        delete[] G;
-        delete[] Sigma;
-        delete[] VT_B;
-        delete[] tau;
-        delete[] Om;
-    }
 };
 
 
@@ -129,7 +113,8 @@ long measure_us(Fn&& fn) {
 ///
 /// Outputs `U_out` (m × k, column-major) and `lambda_out` (length k,
 /// descending) as raw heap buffers managed via `util::upsize`. The caller owns
-/// the buffers (FunNystromPP holds them as members and frees them in its dtor).
+/// the buffers. Pass null pointers with zero capacities initially, or provide
+/// arrays allocated with new[] and capacities in elements. Release both with delete[].
 template <typename T, linops::SymmetricLinearOperator SLO, typename RNG>
 void NystromEVD(
     SLO &A_op,
@@ -181,6 +166,8 @@ void NystromEVD(
         ? std::min(std::max((int64_t)4, (int64_t)std::ceil(std::log((double)k))), k)
         : vec_nnz;
 
+    const auto mk = util::checked_mul(m, k);
+    const auto kk = util::checked_mul(k, k);
     using clk = std::chrono::steady_clock;
     auto t_total_start = clk::now();
     long t_alloc = 0, t_syrf = 0, t_matvec = 0;
@@ -201,16 +188,16 @@ void NystromEVD(
     // the orthonormalized iterate at q > 1 (ping-pong partner of ws.Y);
     // ws.Q and ws.tau are not allocated at q = 1.
     t_alloc = detail::measure_us([&] {
-        util::upsize(ws.Y,     ws.Y_sz,     m * k);
-        util::upsize(ws.G,     ws.G_sz,     k * k);
-        util::upsize(ws.Sigma, ws.Sigma_sz, k);
-        util::upsize(ws.VT_B,  ws.VT_B_sz,  k * k);
-        util::upsize(U_out,      U_out_sz,      m * k);
+        ws.Y.ensure(mk);
+        ws.G.ensure(kk);
+        ws.Sigma.ensure(k);
+        ws.VT_B.ensure(kk);
+        util::upsize(U_out,      U_out_sz,      mk);
         util::upsize(lambda_out, lambda_out_sz, k);
-        if (dense_sketch) util::upsize(ws.Om, ws.Om_sz, m * k);
+        if (dense_sketch) ws.Om.ensure(mk);
         if (q > 1) {
-            util::upsize(ws.Q,   ws.Q_sz,   m * k);
-            util::upsize(ws.tau, ws.tau_sz, k);
+            ws.Q.ensure(mk);
+            ws.tau.ensure(k);
         }
     });
 
@@ -225,21 +212,21 @@ void NystromEVD(
     t_syrf = detail::measure_us([&] {
         if (dense_sketch) {
             RandBLAS::DenseDist D(m, k);
-            state = RandBLAS::fill_dense(D, ws.Om, state);
+            state = RandBLAS::fill_dense(D, ws.Om.data(), state);
         } else {
             RandBLAS::fill_sparse(S);
             state = S.next_state;
         }
         if (q > 1) {
-            if (dense_sketch) A_op(Layout::ColMajor, k, (T)1, ws.Om, m, (T)0, ws.Y, m);
-            else              A_op(Layout::ColMajor, k, (T)1, S, (T)0, ws.Y, m);
+            if (dense_sketch) A_op(Layout::ColMajor, k, (T)1, ws.Om.data(), m, (T)0, ws.Y.data(), m);
+            else              A_op(Layout::ColMajor, k, (T)1, S, (T)0, ws.Y.data(), m);
             for (int64_t iter = 1; iter < q; ++iter) {
-                lapack::geqrf(m, k, ws.Y, m, ws.tau);
-                lapack::ungqr(m, k, k, ws.Y, m, ws.tau);
+                if (lapack::geqrf(m, k, ws.Y.data(), m, ws.tau.data()) != 0 ||
+                    lapack::ungqr(m, k, k, ws.Y.data(), m, ws.tau.data()) != 0)
+                    throw std::runtime_error("NystromEVD: subspace iteration QR failed");
                 std::swap(ws.Q, ws.Y);
-                std::swap(ws.Q_sz, ws.Y_sz);
                 if (iter < q - 1)
-                    A_op(Layout::ColMajor, k, (T)1, ws.Q, m, (T)0, ws.Y, m);
+                    A_op(Layout::ColMajor, k, (T)1, ws.Q.data(), m, (T)0, ws.Y.data(), m);
             }
         }
     });
@@ -249,44 +236,44 @@ void NystromEVD(
     //   A·Q on the last orthonormalized iterate).
     t_matvec = detail::measure_us([&] {
         if (q == 1 && dense_sketch)
-            A_op(Layout::ColMajor, k, (T)1, ws.Om, m, (T)0, ws.Y, m);
+            A_op(Layout::ColMajor, k, (T)1, ws.Om.data(), m, (T)0, ws.Y.data(), m);
         else if (q == 1)
-            A_op(Layout::ColMajor, k, (T)1, S, (T)0, ws.Y, m);
+            A_op(Layout::ColMajor, k, (T)1, S, (T)0, ws.Y.data(), m);
         else
-            A_op(Layout::ColMajor, k, (T)1, ws.Q, m, (T)0, ws.Y, m);
+            A_op(Layout::ColMajor, k, (T)1, ws.Q.data(), m, (T)0, ws.Y.data(), m);
     });
 
     // ---- Shifted Nyström spectral recovery (Algorithm 2, lines 3-8) ----
     auto t_specrec_start = clk::now();
 
     detail::nystrom_recovery<T>(m, k,
-        {ws.Y, ws.G, ws.Sigma, ws.VT_B, ws.clamped_eigenvalues},
+        {ws.Y.data(), ws.G.data(), ws.Sigma.data(), ws.VT_B.data(), ws.clamped_eigenvalues},
         U_out, lambda_out,
         [&](T nu) {
             // [Alg. 2, line 4] Y_nu = Y + nu*Omega. Keep the SASO sparse.
             if (q == 1 && dense_sketch) {
-                blas::axpy(m * k, nu, ws.Om, 1, ws.Y, 1);
+                blas::axpy(m * k, nu, ws.Om.data(), 1, ws.Y.data(), 1);
             } else if (q == 1) {
                 auto S_coo = RandBLAS::coo_view_of_skop(S);
                 for (int64_t t = 0; t < S_coo.nnz; ++t)
-                    ws.Y[S_coo.rows[t] + S_coo.cols[t] * m] += nu * S_coo.vals[t];
+                    ws.Y.data()[S_coo.rows[t] + S_coo.cols[t] * m] += nu * S_coo.vals[t];
             } else {
-                blas::axpy(m * k, nu, ws.Q, 1, ws.Y, 1);
+                blas::axpy(m * k, nu, ws.Q.data(), 1, ws.Y.data(), 1);
             }
         },
         [&] {
             // [Alg. 2, line 5] Form both triangles of Omega^T*Y_nu.
             if (q == 1 && dense_sketch) {
                 blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, k, k, m,
-                           (T)1, ws.Om, m, ws.Y, m, (T)0, ws.G, k);
+                           (T)1, ws.Om.data(), m, ws.Y.data(), m, (T)0, ws.G.data(), k);
             } else if (q == 1) {
                 RandBLAS::sketch_general(Layout::ColMajor, Op::Trans, Op::NoTrans,
-                                         k, k, m, (T)1, S, 0, 0, ws.Y, m, (T)0, ws.G, k);
+                                         k, k, m, (T)1, S, 0, 0, ws.Y.data(), m, (T)0, ws.G.data(), k);
             } else {
                 blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, k, k, m,
-                           (T)1, ws.Q, m, ws.Y, m, (T)0, ws.G, k);
+                           (T)1, ws.Q.data(), m, ws.Y.data(), m, (T)0, ws.G.data(), k);
             }
-        }, vnz);
+        }, dense_sketch || q > 1 ? -1 : vnz);
 
     auto t_specrec_end = clk::now();
     if (t_specrec_ms_out) {
