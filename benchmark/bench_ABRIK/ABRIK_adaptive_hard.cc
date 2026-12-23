@@ -44,8 +44,8 @@ Output CSV (long format, one data point per row):
                  benchmark's residual evaluation is excluded in both.
   status       = sweep: converged (residual <= tol over target_rank triplets), running
                  (budget exhausted), under_delivered (fewer than target_rank triplets), or
-                 BK's terminal state (norm_converged, rank_deficient, saturated);
-                 adaptive: converged, max_retries, norm_converged, rank_deficient,
+                 BK's terminal state (rank_deficient, saturated);
+                 adaptive: converged, max_retries, rank_deficient,
                  under_delivered, saturated;
                  failed in either mode when the call returned an error
 
@@ -74,7 +74,7 @@ Usage:
 #include "rl_linops.hh"
 #include "rl_svd_residual.hh"
 #include "ext_matrix_io.hh"
-#include "abrik_bench_common.hh"
+#include "rl_bench_utils.hh"
 
 #include <RandBLAS.hh>
 #include <chrono>
@@ -100,7 +100,6 @@ static const char* kUsage =
 static const char* bk_reason_name(RandLAPACK::BKTermination r) {
     switch (r) {
         case RandLAPACK::BKTermination::max_iters_reached: return "running";
-        case RandLAPACK::BKTermination::norm_converged:    return "norm_converged";
         case RandLAPACK::BKTermination::rank_deficient:    return "rank_deficient";
         case RandLAPACK::BKTermination::saturated:         return "saturated";
     }
@@ -112,7 +111,6 @@ static const char* abrik_reason_name(RandLAPACK::ABRIKTermination r) {
         case RandLAPACK::ABRIKTermination::not_adaptive:    return "not_adaptive";
         case RandLAPACK::ABRIKTermination::converged:       return "converged";
         case RandLAPACK::ABRIKTermination::max_retries:     return "max_retries";
-        case RandLAPACK::ABRIKTermination::norm_converged:  return "norm_converged";
         case RandLAPACK::ABRIKTermination::rank_deficient:  return "rank_deficient";
         case RandLAPACK::ABRIKTermination::under_delivered: return "under_delivered";
         case RandLAPACK::ABRIKTermination::saturated:       return "saturated";
@@ -206,7 +204,7 @@ static void run_instance(
 
 template <typename T>
 static int run_benchmark(int argc, char* argv[]) {
-    if (argc < 12) return abrik_usage(argv[0], kUsage);
+    if (argc < 12) return RandLAPACK::bench::usage_error(argv[0], kUsage);
 
     std::string output_dir = argv[2];
     std::string input_path = argv[3];
@@ -219,7 +217,7 @@ static int run_benchmark(int argc, char* argv[]) {
     int num_b_sz           = std::stoi(argv[10]);
     if (num_runs < 1 || num_b_sz < 1 || argc < 11 + num_b_sz) {
         std::cerr << "Error: num_runs and num_block_sizes must be >= 1, with every block size given\n";
-        return abrik_usage(argv[0], kUsage);
+        return RandLAPACK::bench::usage_error(argv[0], kUsage);
     }
     if (iters_start < 1 || iters_step < 1 || iters_max < iters_start) {
         std::cerr << "Error: need 1 <= iters_start <= iters_max and iters_step >= 1\n";
@@ -258,14 +256,14 @@ static int run_benchmark(int argc, char* argv[]) {
     int64_t n = mat.n;
 
     std::ofstream outfile;
-    std::string out_path = abrik_open_csv(output_dir, "ABRIK_adaptive_hard", outfile);
+    std::string out_path = RandLAPACK::bench::open_csv(output_dir, "ABRIK_adaptive_hard", outfile);
     if (!outfile) return 1;
 
     std::ostringstream oss_b;
     for (auto v : block_sizes) oss_b << v << ", ";   // comma list, as the readers split it
 
     outfile << "# ABRIK adaptive-termination benchmark\n"
-            << "# RANDLAPACK_GIT_COMMIT=" << abrik_build_commit() << "\n"
+            << "# RANDLAPACK_GIT_COMMIT=" << RandLAPACK::bench::build_commit() << "\n"
             << "# Precision: " << argv[1] << "\n"
             << "# Input matrix: " << input_path << "\n"
             << "# Input size: " << m << " x " << n << "\n"
@@ -316,5 +314,5 @@ static int run_benchmark(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
-    return abrik_bench_main(argc, argv, kUsage, run_benchmark<double>, run_benchmark<float>);
+    return RandLAPACK::bench::precision_main(argc, argv, kUsage, run_benchmark<double>, run_benchmark<float>);
 }

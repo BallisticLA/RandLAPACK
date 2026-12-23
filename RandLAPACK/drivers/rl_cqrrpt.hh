@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rl_exceptions.hh"
+#include "rl_status.hh"
 #include "rl_util.hh"
 #include "rl_blaspp.hh"
 #include "rl_lapackpp.hh"
@@ -64,6 +65,7 @@ class CQRRPT : public CQRRPTalg<T, RNG> {
             panel_pivoting = 1;
             orthogonalization = false;
             nnz = 2;
+            rank = 0;
         }
 
         /// Computes a QR factorization with column pivots of the form:
@@ -85,7 +87,7 @@ class CQRRPT : public CQRRPTalg<T, RNG> {
         ///
         /// @param[in] R
         ///     Represents the upper-triangular R factor of QR factorization.
-        ///     On entry, is empty and may not have any space allocated for it.
+        ///     On entry, an n-by-n buffer with leading dimension ldr >= n; its contents are ignored.
         ///
         /// @param[in] state
         ///     RNG state parameter, required for sketching operator generation.
@@ -95,13 +97,18 @@ class CQRRPT : public CQRRPTalg<T, RNG> {
         ///     Matrix is stored explicitly.
         ///
         /// @param[out] R
-        ///     Stores k-by-n matrix with upper-triangular R factor.
-        ///     Zero entries are not compressed.
+        ///     Rows 0:rank hold the upper-trapezoidal R factor; all other entries
+        ///     of the n-by-n block are zero. Not formed in orthogonalization mode.
         ///
         /// @param[out] J
-        ///     Stores k integer type pivot index entries.
+        ///     Stores n integer type pivot index entries. For a nonempty zero A (or a zero sketch of it),
+        ///     J = 1, ..., n and the rank is 0.
         ///
         /// @return = 0: successful exit
+        ///         = 1: the QRCP of a nonzero sketch left a zero on R_sk's diagonal within the estimated rank
+        ///              (BQRRP can, when its own sketch of the sketch underflows or overflows); rank is set to 0
+        ///         = 2: A holds an Inf or a NaN, or the sketch, its R factor or the Gram diagonal overflowed;
+        ///              rank is set to 0, and A, R and J hold intermediate values
         ///
 
         int call(
@@ -168,6 +175,9 @@ int CQRRPT<T, RNG>::call(
     randlapack_require(!(R == nullptr && n > 0)) << "R buffer is null but n=" << n << " > 0";
     randlapack_require(!(J == nullptr && n > 0)) << "J buffer is null but n=" << n << " > 0";
 
+    // R's contents on entry are ignored: the parts the algorithm does not write are read as zeros.
+    lapack::laset(MatrixType::General, n, n, (T) 0.0, (T) 0.0, R, ldr);
+
     ///--------------------TIMING VARS--------------------/
     steady_clock::time_point saso_t_stop;
     steady_clock::time_point saso_t_start;
@@ -199,9 +209,8 @@ int CQRRPT<T, RNG>::call(
     int64_t d = d_factor * n;
     // A constant for initial rank estimation.
     T eps_initial_rank_estimation = 2 * std::pow(std::numeric_limits<T>::epsilon(), 0.95);
-    // Variables for a posteriori rank estimation.
+    // Rank estimated a posteriori.
     int64_t new_rank;
-    T running_max, running_min, curr_entry;
 
     T* A_hat = new T[d * n]();
     T* tau   = new T[n]();
@@ -216,7 +225,8 @@ int CQRRPT<T, RNG>::call(
         saso_t_start = steady_clock::now();
 
     /// Generating a SASO
-    RandBLAS::SparseDist DS(d, m, this->nnz);
+    // Short-axis major, which the non-finite scan below relies on.
+    RandBLAS::SparseDist DS(d, m, this->nnz, RandBLAS::Axis::Short);
     RandBLAS::SparseSkOp<T, RNG> S(DS, state);
     state = S.next_state;
 
@@ -225,6 +235,27 @@ int CQRRPT<T, RNG>::call(
         Layout::ColMajor, Op::NoTrans, Op::NoTrans,
         d, n, m, (T) 1.0, S, 0, 0, A, lda, (T) 0.0, A_hat, d
     );
+
+    // Report an Inf or NaN in A, or overflow in the sketch, before the QRCP, which can stop early, and the zero test
+    // below. For d <= m every column of the short-axis-major S has nonzeros, so every entry of A reaches the sketch;
+    // for d > m a row of A can get no weight, so A is scanned too.
+    if (!RandLAPACK::util::all_finite(d, n, A_hat, d) || (d > m && !RandLAPACK::util::all_finite(m, n, A, lda))) {
+        this->rank = 0;
+        delete[] A_hat;
+        delete[] tau;
+        delete[] J_buf;
+        return 2;
+    }
+
+    // A zero sketch gives rank 0, decided on the sketch itself: BQRRP can leave R_sk zero for a nonzero sketch.
+    if (std::all_of(A_hat, A_hat + d * n, [](T x) { return x == (T) 0; })) {
+        this->rank = 0;
+        std::iota(J, J + n, (int64_t) 1);
+        delete[] A_hat;
+        delete[] tau;
+        delete[] J_buf;
+        return 0;
+    }
 
     if(this -> timing) {
         saso_t_stop = steady_clock::now();
@@ -255,12 +286,23 @@ int CQRRPT<T, RNG>::call(
         rank_reveal_t_start = steady_clock::now();
     }
 
-    // Check if the input is all zeros
-    if (!A_hat[0]) {
+    // The QRCP can leave a non-finite diagonal in R_sk, for example when a column norm of a finite sketch exceeds
+    // the largest T.
+    if (!RandLAPACK::util::all_finite((int64_t) 1, std::min(d, n), A_hat, d + 1)) {
+        this->rank = 0;
         delete[] A_hat;
         delete[] tau;
         delete[] J_buf;
-        return 0;
+        return 2;
+    }
+
+    // The sketch is nonzero, so a zero R_sk(0, 0) means the QRCP failed.
+    if (!A_hat[0]) {
+        this->rank = 0;
+        delete[] A_hat;
+        delete[] tau;
+        delete[] J_buf;
+        return 1;
     }
 
     /// Using naive rank estimation to ensure that R used for preconditioning is invertible.
@@ -274,7 +316,6 @@ int CQRRPT<T, RNG>::call(
         }
     }
     this->rank = k;
-    new_rank = k;
 
     if(this -> timing)
         rank_reveal_t_stop = steady_clock::now();
@@ -297,6 +338,7 @@ int CQRRPT<T, RNG>::call(
 
     // A_pre * R_sp = AP
     if (!RandLAPACK::util::diag_is_nonzero(k, R_sp, ldr)) {
+        this->rank = 0;
         delete[] A_hat;
         delete[] tau;
         delete[] J_buf;
@@ -311,28 +353,20 @@ int CQRRPT<T, RNG>::call(
 
     // Do Cholesky QR
     blas::syrk(Layout::ColMajor, Uplo::Upper, Op::Trans, k, m, (T) 1.0, A, lda, (T) 0.0, R_sp, ldr);
-    if(lapack::potrf(Uplo::Upper, k, R_sp, ldr)) {
-        // Perform aposteriori rank estimation of CholQR failed?
-
-        // Re-estimate rank after we have the R-factor form Cholesky QR.
-        // The strategy here is the same as in naive rank estimation.
-        // This also automatically takes care of any potential failures in Cholesky factorization.
-        // Note that the diagonal of R_sp may not be sorted, so we need to keep the running max/min
-        // We expect the loss in the orthogonality of Q to be approximately equal to u * cond(R_sp)^2, where u is the unit roundoff for the numerical type T.
-        running_max = R_sp[0];
-        running_min = R_sp[0];
-        T cond_threshold = std::sqrt(this->eps / std::numeric_limits<T>::epsilon());
-
-        for(i = 0; i < k; ++i) {
-            curr_entry = std::abs(R_sp[i * ldr + i]);
-            running_max = std::max(running_max, curr_entry);
-            running_min = std::min(running_min, curr_entry);
-            if((running_min * cond_threshold < running_max) && i > 1) {
-                new_rank = i - 1;
-                break;
-            }
-        }
+    if (RL_TEST_FAULT("CQRRPT.gram_nan"))
+        R_sp[0] = std::numeric_limits<T>::quiet_NaN();
+    // A non-finite Gram diagonal (the preconditioned A overflowed) would make potrf fail or return a non-finite
+    // factor, and the rank cut below is only for finite, numerically rank-deficient data.
+    if (!RandLAPACK::util::all_finite((int64_t) 1, k, R_sp, ldr + 1)) {
+        this->rank = 0;
+        delete[] A_hat;
+        delete[] tau;
+        delete[] J_buf;
+        return 2;
     }
+    int64_t info = lapack::potrf(Uplo::Upper, k, R_sp, ldr);
+    // If CholQR failed, re-estimate the rank a posteriori from the completed columns of R_sp.
+    new_rank = util::cholqr_failure_rank(k, R_sp, ldr, info, this->eps);
 
     // Set the rank parameter to the value computed a posteriori.
     this->rank = new_rank;
@@ -344,8 +378,13 @@ int CQRRPT<T, RNG>::call(
         cholqr_t_stop = steady_clock::now();
 
     if (!this->orthogonalization) {
-        // Get the final R-factor -- undoing the preconditioning
+        // After a failed potrf, R_sp[0:new_rank, new_rank:k] need not be a factor: rebuild it as Q' * A_pre[:, new_rank:k].
+        if (new_rank < k)
+            blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, new_rank, k - new_rank, m, (T) 1.0, A, lda, &A[lda * new_rank], lda, (T) 0.0, &R_sp[ldr * new_rank], ldr);
+        // Get the final R-factor, undoing the preconditioning
         blas::trmm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, new_rank, n, (T) 1.0, A_hat, d, R_sp, ldr); 
+        // Rows past the rank hold leftovers of the Cholesky factor.
+        lapack::laset(MatrixType::General, n - new_rank, n, (T) 0.0, (T) 0.0, &R[new_rank], ldr);
     } 
     else if (new_rank != n) {
         // Complete the orthonormal set

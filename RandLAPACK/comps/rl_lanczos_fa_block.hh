@@ -4,6 +4,7 @@
 #include "rl_lapackpp.hh"
 #include "rl_linops.hh"
 #include "rl_util.hh"
+#include "rl_memory.hh"
 #include "rl_lanczos_fa.hh"
 
 #include <RandBLAS.hh>
@@ -69,7 +70,7 @@ public:
     ///  false = none.
     bool reorth = true;
 
-    // Internal buffers - grown with new/delete[], never shrunk between calls.
+    // Non-owning views into the grow-only buffers below.
     // Dimension key: n = operator dimension, s = block size, d = Lanczos steps.
     //
     // K_big:     (d+1)*n*s  - block Krylov basis + matvec scratch.
@@ -92,12 +93,12 @@ public:
     // proj_buf:  reorthogonalization scratch (Q^T * Y projection); reused
     //   across steps. Block-MGS only ever needs s*s (one previous block's
     //   projection at a time).
-    T* K_big     = nullptr; int64_t K_big_sz     = 0;
-    T* R0_buf    = nullptr; int64_t R0_sz        = 0;
-    T* tau_buf   = nullptr; int64_t tau_buf_sz   = 0;
-    T* T_blk     = nullptr; int64_t T_blk_sz     = 0;
-    T* workspace = nullptr; int64_t workspace_sz = 0;
-    T* proj_buf  = nullptr; int64_t proj_buf_sz  = 0;
+    T* K_big = nullptr;
+    T* R0_buf = nullptr;
+    T* tau_buf = nullptr;
+    T* T_blk = nullptr;
+    T* workspace = nullptr;
+    T* proj_buf = nullptr;
 
     bool timing = false;
     std::vector<long> times;
@@ -163,11 +164,11 @@ public:
     BlockLanczosFA(const BlockLanczosFA&)            = delete;
     BlockLanczosFA& operator=(const BlockLanczosFA&) = delete;
 
-    ~BlockLanczosFA() {
-        delete[] K_big; delete[] R0_buf; delete[] tau_buf;
-        delete[] T_blk; delete[] workspace; delete[] proj_buf;
-    }
+private:
+    util::GrowBuffer<T> K_big_storage, R0_buf_storage, tau_buf_storage, T_blk_storage, workspace_storage, proj_buf_storage;
+    int64_t run_n = 0, run_s = 0;
 
+public:
     // ------------------------------------------------------------------
     /// Run the d-step block Lanczos recurrence on B (n×s col-major).
     /// Fills K_big, R0_buf, and T_blk (the block tridiagonal, assembled in
@@ -189,6 +190,9 @@ public:
     template <linops::SymmetricLinearOperator SLO>
     void run_lanczos(SLO& A, const T* B, int64_t n, int64_t s, int64_t d,
                      const std::function<bool(int64_t)>& stop_after = {}) {
+        run_n = 0;  // Invalidate the previous basis before any operation can fail.
+        if (n <= 0 || n != A.dim || d == std::numeric_limits<int64_t>::max())
+            throw std::invalid_argument("Lanczos: invalid operator dimension or depth");
         using namespace std::chrono;
         steady_clock::time_point _mv_t0, _mv_t1;
         // A block wider than the operator dimension has no valid reduced QR
@@ -213,7 +217,8 @@ public:
         // run_lanczos can be called concurrently from multiple threads, so a
         // caller running many iterations in a degenerate d*s > n regime does
         // not spam stderr unboundedly.
-        if (d * s > n) {
+        const int64_t m = util::checked_mul(d, s);
+        if (m > n) {
             static std::atomic<bool> ds_note_emitted{false};
             if (!ds_note_emitted.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr,
@@ -233,13 +238,12 @@ public:
         // struct. That is exactly the cumulative-versus-per-call confusion the telemetry audit
         // found elsewhere. All degradation counters now mean the same thing: totals for this
         // estimate. A caller that wants per-run figures should construct a fresh object.
-        const int64_t m = d * s;   // T_k dimension / its leading dimension
 
-        util::upsize(K_big,   K_big_sz,   (d + 1) * n * s);
-        util::upsize(R0_buf,  R0_sz,      s * s);
-        util::upsize(tau_buf, tau_buf_sz, s);
-        util::upsize(T_blk,   T_blk_sz,   m * m);
-        if (reorth) util::upsize(proj_buf, proj_buf_sz, s * s);
+        K_big = K_big_storage.ensure(util::checked_mul(d + 1, util::checked_mul(n, s)));
+        R0_buf = R0_buf_storage.ensure(s * s);
+        tau_buf = tau_buf_storage.ensure(s);
+        T_blk = T_blk_storage.ensure(util::checked_mul(m, m));
+        if (reorth) proj_buf = proj_buf_storage.ensure(s * s);
 
         // Zero T_blk's background once per run (persistent workspace: it holds
         // the previous call's eigenvectors); the recurrence then writes only
@@ -249,11 +253,13 @@ public:
         // [line 1] Q₀, R₀ ← qr(B).  Q0 overwrites K_big[0..n*s-1].
         T* Q0 = K_big;
         lapack::lacpy(lapack::MatrixType::General, n, s, B, n, Q0, n);
-        lapack::geqrf(n, s, Q0, n, tau_buf);
+        if (lapack::geqrf(n, s, Q0, n, tau_buf) != 0)
+            throw std::runtime_error("BlockLanczosFA: geqrf failed");
         this->note_qr_rank(Q0, s, n);
         lapack::laset(lapack::MatrixType::General, s, s, (T)0, (T)0, R0_buf, s);
         lapack::lacpy(lapack::MatrixType::Upper, s, s, Q0, n, R0_buf, s);
-        lapack::orgqr(n, s, s, Q0, n, tau_buf);
+        if (lapack::orgqr(n, s, s, Q0, n, tau_buf) != 0)
+            throw std::runtime_error("BlockLanczosFA: orgqr failed");
 
         // [line 2] for i = 0..d−1 (i ≡ step)
         for (int64_t step = 0; step < d; ++step) {
@@ -319,10 +325,12 @@ public:
             //  Skipped at the last step: Q_d is never needed by apply_f.)
             if (step < d - 1) {
                 T* B_step = T_blk + b0 * m + (b0 + s);
-                lapack::geqrf(n, s, Y, n, tau_buf);
+                if (lapack::geqrf(n, s, Y, n, tau_buf) != 0)
+                    throw std::runtime_error("BlockLanczosFA: geqrf failed");
                 this->note_qr_rank(Y, s, n);
                 lapack::lacpy(lapack::MatrixType::Upper, s, s, Y, n, B_step, m);
-                lapack::orgqr(n, s, s, Y, n, tau_buf);
+                if (lapack::orgqr(n, s, s, Y, n, tau_buf) != 0)
+                    throw std::runtime_error("BlockLanczosFA: orgqr failed");
             }
 
             // Leading (step+1)*s block-tridiagonal is now complete; offer the
@@ -330,6 +338,8 @@ public:
             steps_run = step + 1;
             if (stop_after && stop_after(steps_run)) break;
         }
+        run_n = n;
+        run_s = s;
     }
 
     // ------------------------------------------------------------------
@@ -354,6 +364,8 @@ public:
         // written its off-diagonal B block with a still-zero diagonal
         // neighbor, so evaluating f(T) at the full d would silently use a
         // corrupted trailing tail. Evaluate at the depth actually run.
+        if (run_n == 0 || n != run_n || s != run_s)
+            throw std::invalid_argument("BlockLanczosFA::apply_f: no matching unconsumed basis");
         if (steps_run < 1)
             throw std::invalid_argument("BlockLanczosFA::apply_f: run_lanczos has not been called");
         if (d != run_d)
@@ -362,7 +374,7 @@ public:
                 " does not match the last run_lanczos d = " + std::to_string(run_d));
         const int64_t m_full = run_d * s;      // T_blk's leading dimension
         const int64_t m      = steps_run * s;  // valid tridiagonal dimension
-        util::upsize(workspace, workspace_sz, m_full + 2 * m_full * s);
+        workspace = workspace_storage.ensure(util::checked_mul(m_full, 1 + 2 * s));
 
         T* eig_vals = workspace;
         T* G        = eig_vals + m_full;
@@ -371,7 +383,9 @@ public:
 
         // [line 10] (V, λ) ← syevd(T_k): eigenvectors V overwrite the leading
         // m×m block of T_blk (lda = m_full), eig_vals → λ.
-        lapack::syevd(lapack::Job::Vec, blas::Uplo::Lower, m, T_dense, m_full, eig_vals);
+        run_n = 0;  // syevd consumes the tridiagonal, even if evaluation later fails.
+        if (lapack::syevd(lapack::Job::Vec, blas::Uplo::Lower, m, T_dense, m_full, eig_vals) != 0)
+            throw std::runtime_error("BlockLanczosFA: syevd failed");
 
         // [line 11a] W (s×m col-major, ld=s; stored in the G buffer): W[i,j] = f(λⱼ)*V[i,j]
         //    for i=0..s-1, j=0..m-1.  Each column j of W is the first s elements of

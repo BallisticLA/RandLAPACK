@@ -4,6 +4,7 @@
 #include "rl_lapackpp.hh"
 #include "rl_linops.hh"
 #include "rl_util.hh"
+#include "rl_memory.hh"
 #include "rl_lanczos_fa_block.hh"
 
 #include <RandBLAS.hh>
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <stdexcept>
 #include <vector>
 
 namespace RandLAPACK {
@@ -74,15 +77,12 @@ enum class BlockQFAScale : int {
 ///   the identity gives Eᵀ T_{t−1}⁻¹ E = D_{t−1}⁻¹ exactly - no (t·s)-sized
 ///   solve is ever formed. For the operator-monotone f this class targets,
 ///   Gauss and Radau-at-0 err on opposite sides (Golub–Meurant), so
-///     |tr(M_U) − tr(M_L)| ≤ adaptive_rtol · tr(L_t)
-///   is a certified relative-error stop (app-blanczos.tex, Thm adaptive-stopping;
-///   the paper's block criterion). `stop_scale` selects the denominator:
-///   GaussSide takes the theorem literally (scale = max(|tr_U|, tiny), the Gauss
-///   side); MaxBoth (default) additionally guards against tr_L exceeding tr_U
-///   outside the operator-monotone regime by taking scale = max(|tr_U|, |tr_L|,
-///   tiny). The two coincide up to roundoff whenever tr_U ≥ tr_L, which holds
-///   throughout for the PSD-A, operator-monotone-f≥0 case this class targets -
-///   MaxBoth is the conservative default. A non-PD pivot (potrf failure on D) means T is
+///   the gap bounds the trace error in exact arithmetic. The stopping test
+///   compares that gap with adaptive_rtol times the selected scale. For a
+///   nonnegative bracket and rtol < 1, the relative error with respect to the
+///   true trace is bounded by rtol / (1 - rtol) when the floor is inactive.
+///   GaussSide scales by |tr_U| and MaxBoth by max(|tr_U|, |tr_L|), both
+///   floored at the smallest normal number. A failed Cholesky means T is
 ///   not positive definite - indefinite A or breakdown - and disables the
 ///   certificate for the rest of the run: the recurrence runs to the cap and
 ///   the result is reported UNcertified rather than dividing by a bad pivot,
@@ -120,7 +120,7 @@ public:
     BlockQFAStop   stop_rule     = BlockQFAStop::Radau;  ///< certificate variant
     BlockQFAReturn return_mode   = BlockQFAReturn::Gauss;///< value returned on a certified stop
     BlockQFAScale  stop_scale    = BlockQFAScale::MaxBoth;///< Radau bracket denominator (see BlockQFAScale)
-    T              adaptive_rtol = (T)1e-2;              ///< Radau: certified rel err; Window: rel-change tol
+    T              adaptive_rtol = (T)1e-2;              ///< Radau: relative bracket width; Window: relative change
     int64_t        check_every   = 1;                    ///< 1 = geometric ladder; >1 = fixed stride
 
     // Window-rule knobs (stop_rule = Window only). First convergence test
@@ -168,13 +168,13 @@ public:
     //  Dchol_buf : s×s scratch - Cholesky factor of D_{t−1}, then reused.
     //  Bt_buf    : s×s scratch - B_{t−1}ᵀ, overwritten by L⁻¹B_{t−1}ᵀ (trsm).
     //  hist_buf  : Window rule's tr(M_k) history (one entry per check, ≤ d).
-    T* workspace  = nullptr; int64_t workspace_sz  = 0;
-    T* M_scratch  = nullptr; int64_t M_scratch_sz  = 0;
-    T* ML_scratch = nullptr; int64_t ML_scratch_sz = 0;
-    T* D_buf      = nullptr; int64_t D_buf_sz      = 0;
-    T* Dchol_buf  = nullptr; int64_t Dchol_buf_sz  = 0;
-    T* Bt_buf     = nullptr; int64_t Bt_buf_sz     = 0;
-    T* hist_buf   = nullptr; int64_t hist_buf_sz   = 0;
+    T* workspace = nullptr;
+    T* M_scratch = nullptr;
+    T* ML_scratch = nullptr;
+    T* D_buf = nullptr;
+    T* Dchol_buf = nullptr;
+    T* Bt_buf = nullptr;
+    T* hist_buf = nullptr;
 
     // Profiling, matching the LanczosFA / BlockLanczosFA surface: set `timing`
     // and read `times` after call(). Six slots, microseconds:
@@ -200,10 +200,16 @@ public:
     BlockLanczosQFA(const BlockLanczosQFA&)            = delete;
     BlockLanczosQFA& operator=(const BlockLanczosQFA&) = delete;
 
-    ~BlockLanczosQFA() {
-        delete[] workspace; delete[] M_scratch; delete[] ML_scratch;
-        delete[] D_buf; delete[] Dchol_buf; delete[] Bt_buf; delete[] hist_buf;
-    }
+private:
+    util::GrowBuffer<T> workspace_storage;
+    util::GrowBuffer<T> M_scratch_storage;
+    util::GrowBuffer<T> ML_scratch_storage;
+    util::GrowBuffer<T> D_buf_storage;
+    util::GrowBuffer<T> Dchol_buf_storage;
+    util::GrowBuffer<T> Bt_buf_storage;
+    util::GrowBuffer<T> hist_buf_storage;
+
+public:
 
     // ------------------------------------------------------------------
     /// Compute M = Bᵀ f(A) B (s×s, col-major, ld = s) into `out`. B is n×s
@@ -215,6 +221,14 @@ public:
     template <linops::SymmetricLinearOperator SLO, std::invocable<T> F>
     void call(SLO& A, const T* B, int64_t n, int64_t s, F f, int64_t d, T* out) {
         using namespace std::chrono;
+        certified = false;
+        bracket_evaluated = false;
+        if (n <= 0 || n != A.dim || s <= 0 || s > n || d <= 0)
+            throw std::invalid_argument("BlockLanczosQFA: expected 0 < s <= n == A.dim and d > 0");
+        if (adaptive && (!std::isfinite(adaptive_rtol) || adaptive_rtol < T(0)))
+            throw std::invalid_argument("BlockLanczosQFA: adaptive_rtol must be finite and nonnegative");
+        if (adaptive && stop_rule == BlockQFAStop::Window && (adaptive_delay < 1 || adaptive_min < 1))
+            throw std::invalid_argument("BlockLanczosQFA: window delay and minimum depth must be positive");
         if (check_every <= 0)
             throw std::invalid_argument("BlockLanczosQFA::call: check_every must be >= 1");
         fa.reorth = this->reorth;
@@ -225,18 +239,17 @@ public:
         int64_t n_cert_checks = 0;
         if (this->timing) t_start = steady_clock::now();
 
-        this->certified = false;
         this->tr_U = (T)0;
         this->tr_L = (T)0;
 
         bool have_M  = false;  // certificate fired: M_scratch holds M_U at d_used
         bool cert_ok = true;   // block pivot chain still positive definite
         if (this->adaptive && this->stop_rule == BlockQFAStop::Radau) {
-            util::upsize(this->M_scratch,  this->M_scratch_sz,  s * s);
-            util::upsize(this->ML_scratch, this->ML_scratch_sz, s * s);
-            util::upsize(this->D_buf,      this->D_buf_sz,      s * s);
-            util::upsize(this->Dchol_buf,  this->Dchol_buf_sz,  s * s);
-            util::upsize(this->Bt_buf,     this->Bt_buf_sz,     s * s);
+            M_scratch = M_scratch_storage.ensure(util::checked_mul(s, s));
+            ML_scratch = ML_scratch_storage.ensure(util::checked_mul(s, s));
+            D_buf = D_buf_storage.ensure(util::checked_mul(s, s));
+            Dchol_buf = Dchol_buf_storage.ensure(util::checked_mul(s, s));
+            Bt_buf = Bt_buf_storage.ensure(util::checked_mul(s, s));
             const int64_t dmax = d;
             auto stop_after = [&](int64_t kdepth) -> bool {
                 // Maintain the pivot D_kdepth FIRST (every step, cheap O(s³));
@@ -273,8 +286,8 @@ public:
                 }
             }
         } else if (this->adaptive) {   // stop_rule == Window (legacy heuristic)
-            util::upsize(this->M_scratch, this->M_scratch_sz, s * s);
-            util::upsize(this->hist_buf,  this->hist_buf_sz,  d);
+            M_scratch = M_scratch_storage.ensure(util::checked_mul(s, s));
+            hist_buf = hist_buf_storage.ensure(d);
             int64_t hist_n = 0;
             const int64_t dmax = d;
             auto stop_after = [&](int64_t kdepth) -> bool {
@@ -307,7 +320,7 @@ public:
         if (have_M && this->certified && this->return_mode == BlockQFAReturn::Midpoint) {
             // out = (M_U + M_L)/2, entrywise.
             for (int64_t e = 0; e < s * s; ++e)
-                out[e] = (T)0.5 * (this->M_scratch[e] + this->ML_scratch[e]);
+                out[e] = std::midpoint(this->M_scratch[e], this->ML_scratch[e]);
         } else if (have_M) {
             lapack::lacpy(lapack::MatrixType::General, s, s, this->M_scratch, s, out, s);
         } else {
@@ -368,7 +381,7 @@ public:
         const int64_t m      = kdepth * s;   // active tridiagonal dimension
         const int64_t src_ld = dmax   * s;   // leading dim of fa.T_blk
         const int64_t v_ld   = preserve_T ? m : src_ld;
-        util::upsize(workspace, workspace_sz, m + s * m + (preserve_T ? m * m : 0));
+        workspace = workspace_storage.ensure(util::checked_mul(m, 1 + s + (preserve_T ? m : 0)));
         T* eig_vals = workspace;
         T* W        = eig_vals + m;   // s × m col-major (ld = s)
         T* V;                         // m × m (ld = v_ld): T block, then its eigenvectors
@@ -387,26 +400,25 @@ public:
     }
 
     /// Radau-side variant: same reduction, but from T̂ = T with the trailing
-    /// diagonal block replaced by Â_t = A_t − D_t (D_last = the maintained
-    /// pivot D_t, s×s, lower triangle valid). Always preserving - the Gauss
+    /// diagonal block replaced by the saved correction B D⁻¹ Bᵀ (lower
+    /// triangle valid). Always preserving - the Gauss
     /// side and/or the continuing recurrence still need T_blk.
     template <std::invocable<T> F>
     void compute_M_radau(F f, int64_t s, int64_t kdepth, int64_t dmax,
-                         const T* D_last, T* out) {
+                         const T* corner, T* out) {
         const int64_t m      = kdepth * s;
         const int64_t src_ld = dmax   * s;
-        util::upsize(workspace, workspace_sz, m + s * m + m * m);
+        workspace = workspace_storage.ensure(util::checked_mul(m, 1 + s + m));
         T* eig_vals = workspace;
         T* W        = eig_vals + m;
         T* V        = W + s * m;
         lapack::lacpy(lapack::MatrixType::General, m, m, fa.T_blk, src_ld, V, m);
-        // Corner block (rows/cols m-s .. m-1): Â_t = A_t − D_t. V's corner
-        // holds A_t; subtract D_t's lower triangle and mirror, so V stays
-        // fully symmetric (its upper triangle was copied from A_t too).
+        // Copy the correction directly. Reconstructing it as A_t - D_t
+        // can lose every significant digit when D_t is close to A_t.
         const int64_t c0 = m - s;
         for (int64_t j = 0; j < s; ++j) {
             for (int64_t i = j; i < s; ++i) {
-                const T v = V[(c0 + i) + (c0 + j) * m] - D_last[i + j * s];
+                const T v = corner[i + j * s];
                 V[(c0 + i) + (c0 + j) * m] = v;
                 V[(c0 + j) + (c0 + i) * m] = v;
             }
@@ -450,15 +462,15 @@ private:
     template <std::invocable<T> F>
     void reduce_fT_to_M(F f, int64_t s, int64_t m, T* V, int64_t v_ld,
                         T* eig_vals, T* W, T* out) {
-        lapack::syevd(lapack::Job::Vec, blas::Uplo::Lower, m, V, v_ld, eig_vals);
+        if (lapack::syevd(lapack::Job::Vec, blas::Uplo::Lower, m, V, v_ld, eig_vals) != 0)
+            throw std::runtime_error("BlockLanczosQFA: syevd failed");
         assemble_M_from_eig(f, s, m, V, v_ld, eig_vals, W, out);
     }
 
     /// Advance the block-LDLᵀ pivot to depth `kdepth`:
     ///   kdepth == 1: D ← A_1;   kdepth ≥ 2: D ← A_t − B_{t−1} D⁻¹ B_{t−1}ᵀ.
-    /// D_buf's LOWER triangle is the valid data throughout (all consumers -
-    /// potrf here and the corner subtraction in compute_M_radau - read lower
-    /// only). Returns false when D fails Cholesky (T not PD: indefinite A or
+    /// D_buf holds the lower triangle of D_t. Factor it at this step, before
+    /// allowing even an at-cap certificate. Returns false if T is not PD (indefinite A or
     /// breakdown), which permanently disables the certificate for this run.
     bool update_pivot(int64_t kdepth, int64_t s, int64_t dmax) {
         const int64_t m = dmax * s;
@@ -466,27 +478,27 @@ private:
         // (t−1)s; math B_{t−1} was written by loop step t−2 at tile
         // (row (t−1)s, col (t−2)s), upper triangular with zero strict lower.
         const T* A_t = fa.T_blk + ((kdepth - 1) * s) * m + ((kdepth - 1) * s);
-        if (kdepth == 1) {
-            lapack::lacpy(lapack::MatrixType::General, s, s, A_t, m, D_buf, s);
-            return true;
-        }
-        const T* B_tm1 = fa.T_blk + ((kdepth - 2) * s) * m + ((kdepth - 1) * s);
-        // Cholesky of D_{t−1} (lower).
-        lapack::lacpy(lapack::MatrixType::General, s, s, D_buf, s, Dchol_buf, s);
-        int64_t info = lapack::potrf(Uplo::Lower, s, Dchol_buf, s);
-        if (info != 0) return false;
-        // Bt_buf ← B_{t−1}ᵀ (general s×s; source tile's strict lower is zero).
-        for (int64_t j = 0; j < s; ++j)
-            for (int64_t i = 0; i < s; ++i)
-                Bt_buf[i + j * s] = B_tm1[j + i * m];
-        // Y = L⁻¹ B_{t−1}ᵀ, then correction B_{t−1} D⁻¹ B_{t−1}ᵀ = Yᵀ Y.
-        blas::trsm(Layout::ColMajor, Side::Left, Uplo::Lower, Op::NoTrans, Diag::NonUnit,
-                   s, s, (T)1.0, Dchol_buf, s, Bt_buf, s);
-        // D ← A_t, then D.lower −= (YᵀY).lower.
         lapack::lacpy(lapack::MatrixType::General, s, s, A_t, m, D_buf, s);
-        blas::syrk(Layout::ColMajor, Uplo::Lower, Op::Trans,
-                   s, s, (T)-1.0, Bt_buf, s, (T)1.0, D_buf, s);
-        return true;
+        if (kdepth > 1) {
+            const T* B_tm1 = A_t - s * m;
+            for (int64_t j = 0; j < s; ++j)
+                for (int64_t i = 0; i < s; ++i)
+                    Bt_buf[i + j * s] = B_tm1[j + i * m];
+            // Dchol_buf still holds the previous pivot's Cholesky factor.
+            blas::trsm(Layout::ColMajor, Side::Left, Uplo::Lower, Op::NoTrans, Diag::NonUnit,
+                       s, s, T(1), Dchol_buf, s, Bt_buf, s);
+            // Reuse the spent factor for YᵀY, then save that corner in Bt_buf.
+            blas::syrk(Layout::ColMajor, Uplo::Lower, Op::Trans,
+                       s, s, T(1), Bt_buf, s, T(0), Dchol_buf, s);
+            for (int64_t j = 0; j < s; ++j) {
+                for (int64_t i = j; i < s; ++i) {
+                    Bt_buf[i + j * s] = Dchol_buf[i + j * s];
+                    D_buf[i + j * s] -= Bt_buf[i + j * s];
+                }
+            }
+        }
+        lapack::lacpy(lapack::MatrixType::Lower, s, s, D_buf, s, Dchol_buf, s);
+        return lapack::potrf(Uplo::Lower, s, Dchol_buf, s) == 0;
     }
 
     /// Evaluate the Gauss/Radau pair at depth `kdepth` into M_scratch /
@@ -495,7 +507,7 @@ private:
     template <std::invocable<T> F>
     bool radau_bracket_check(F f, int64_t s, int64_t kdepth, int64_t dmax) {
         compute_M(f, s, kdepth, dmax, M_scratch, true);
-        compute_M_radau(f, s, kdepth, dmax, D_buf, ML_scratch);
+        compute_M_radau(f, s, kdepth, dmax, Bt_buf, ML_scratch);
         T trU = (T)0, trL = (T)0;
         for (int64_t i = 0; i < s; ++i) {
             trU += M_scratch [i + i * s];
@@ -506,7 +518,8 @@ private:
         const T scale = (this->stop_scale == BlockQFAScale::GaussSide)
             ? std::max(std::abs(trU), std::numeric_limits<T>::min())
             : std::max({std::abs(trU), std::abs(trL), std::numeric_limits<T>::min()});
-        return std::abs(trU - trL) <= this->adaptive_rtol * scale;
+        return std::isfinite(trU) && std::isfinite(trL)
+            && std::abs(trU - trL) <= this->adaptive_rtol * scale;
     }
 };
 

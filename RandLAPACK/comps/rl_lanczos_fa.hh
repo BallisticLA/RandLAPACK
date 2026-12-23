@@ -4,6 +4,7 @@
 #include "rl_lapackpp.hh"
 #include "rl_linops.hh"
 #include "rl_util.hh"
+#include "rl_memory.hh"
 
 #include <RandBLAS.hh>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -108,7 +110,7 @@ public:
     /// Full reorthogonalization is the safe default for a numerical library.
     bool reorth = true;
 
-    // Internal buffers - grown with new/delete[], never shrunk between calls.
+    // Non-owning views into the grow-only buffers below.
     // Dimension key: n = operator dimension, s = number of RHS vectors (columns of B),
     //                d = number of Lanczos steps.
     //
@@ -121,11 +123,11 @@ public:
     //   lapack::stevd expects the diagonal and subdiagonal as separate arrays,
     //   so alpha and beta are stored separately rather than interleaved.
     // normb: s             - column norms of B before normalization.
-    T*      K         = nullptr; int64_t K_sz         = 0;
-    T*      alpha     = nullptr; int64_t alpha_sz     = 0;
-    T*      beta      = nullptr; int64_t beta_sz      = 0;
-    T*      normb     = nullptr; int64_t normb_sz     = 0;
-    T*      workspace = nullptr; int64_t workspace_sz = 0;
+    T* K = nullptr;
+    T* alpha = nullptr;
+    T* beta = nullptr;
+    T* normb = nullptr;
+    T* workspace = nullptr;
 
     bool timing = false;
     std::vector<long> times;   // populated after call() when timing==true
@@ -142,8 +144,20 @@ public:
     LanczosFA(const LanczosFA&)            = delete;
     LanczosFA& operator=(const LanczosFA&) = delete;
 
-    ~LanczosFA() { delete[] K; delete[] alpha; delete[] beta; delete[] normb; delete[] workspace; }
+private:
+    util::GrowBuffer<T> K_storage, alpha_storage, beta_storage, normb_storage, workspace_storage;
+    int64_t run_n = 0, run_s = 0, run_d = 0;
 
+    static void normalize(int64_t n, T* x, T norm) {
+        // The reciprocal of a positive subnormal can overflow.
+        if (norm < std::numeric_limits<T>::min()) {
+            for (int64_t i = 0; i < n; ++i) x[i] /= norm;
+        } else {
+            blas::scal(n, T(1) / norm, x, 1);
+        }
+    }
+
+public:
     // ------------------------------------------------------------------
     /// Run the d-step scalar (per-column) Lanczos recurrence on B.
     /// Fills K, alpha, beta, normb from B (n×s column-major).
@@ -156,6 +170,9 @@ public:
     /// @param[in]  d    Number of Lanczos steps.
     template <linops::SymmetricLinearOperator SLO>
     void run_lanczos(SLO& A, const T* B, int64_t n, int64_t s, int64_t d) {
+        run_n = 0;  // Invalidate the previous basis before any operation can fail.
+        if (n <= 0 || n != A.dim || d == std::numeric_limits<int64_t>::max())
+            throw std::invalid_argument("Lanczos: invalid operator dimension or depth");
         using namespace std::chrono;
         steady_clock::time_point _mv_t0, _mv_t1;
         _t_matvec_us = 0;
@@ -165,10 +182,10 @@ public:
         if (s < 1) throw std::invalid_argument("LanczosFA: column count s must be >= 1.");
 
         // [setup] Grow buffers if needed (not a pseudocode line).
-        util::upsize(K,     K_sz,     (d + 1) * n * s);
-        util::upsize(alpha, alpha_sz, d * s);
-        if (d > 1) util::upsize(beta, beta_sz, (d - 1) * s);
-        util::upsize(normb, normb_sz, s);
+        K = K_storage.ensure(util::checked_mul(d + 1, util::checked_mul(n, s)));
+        alpha = alpha_storage.ensure(d * s);
+        if (d > 1) beta = beta_storage.ensure((d - 1) * s);
+        normb = normb_storage.ensure(s);
 
         // [line 1] for j: normb[j] ← ‖B[:,j]‖;  q_{1,j} ← B[:,j] / normb[j]
         //   (column-normalize B into K[:,:,0])
@@ -180,7 +197,7 @@ public:
             normb[j] = nrm;
             // Zero input column: skip normalization; normb[j]=0 so apply_f outputs zero.
             if (nrm > (T)0)
-                blas::scal(n, (T)1.0 / nrm, K0 + j * n, 1);
+                normalize(n, K0 + j * n, nrm);
         }
 
         // [line 2] W ← A·Q₁  (1 batch matvec: K[:,:,1] = A * K[:,:,0])
@@ -246,7 +263,7 @@ public:
                 T nrm = blas::nrm2(n, K_curr + j * n, 1);
                 beta[j * (d - 1) + i] = nrm;
                 if (nrm > std::numeric_limits<T>::epsilon() * std::abs(alpha[j * d + i]))
-                    blas::scal(n, (T)1.0 / nrm, K_curr + j * n, 1);
+                    normalize(n, K_curr + j * n, nrm);
             }
 
             // [line 8] W ← A·Q_{i+1} (1 batch matvec), fused with the β part of
@@ -267,6 +284,9 @@ public:
             for (int64_t j = 0; j < s; ++j)
                 alpha[j * d + (i + 1)] = blas::dot(n, K_new + j * n, 1, K_curr + j * n, 1);
         }
+        run_n = n;
+        run_s = s;
+        run_d = d;
     }
 
     // ------------------------------------------------------------------
@@ -287,17 +307,18 @@ public:
     /// @param[out] out  n×s output matrix (column-major); overwritten.
     template <std::invocable<T> F>
     void apply_f(F f, int64_t n, int64_t s, int64_t d, T* out) {
+        if (run_n == 0 || n != run_n || s != run_s || d != run_d)
+            throw std::invalid_argument("LanczosFA::apply_f: no matching Lanczos basis");
         // Per-thread workspace: alpha_j(d) + beta_j(d-1) + Z_j(d*d) + c_j(d) + v_j(d) = d^2 + 4d - 1
-        int64_t workspace_per_thread = d * d + 4 * d - 1;
+        int64_t workspace_per_thread = util::checked_mul(d, d + 4) - 1;
         int nthreads = 1;
 #ifdef _OPENMP
         nthreads = omp_get_max_threads();
 #endif
-        util::upsize(workspace, workspace_sz, (int64_t)nthreads * workspace_per_thread);
+        workspace = workspace_storage.ensure(util::checked_mul(nthreads, workspace_per_thread));
 
         // [line 10] for j = 1..s - s independent d×d eigenproblems, parallel.
-#pragma omp parallel for schedule(static)
-        for (int64_t j = 0; j < s; ++j) {
+        auto evaluate = [&](int64_t j) {
             int tid = 0;
 #ifdef _OPENMP
             tid = omp_get_thread_num();
@@ -341,7 +362,10 @@ public:
             // −O(ε‖A‖) would NaN e.g. sqrt), matching LanczosQFA::quad_e1 and
             // BlockLanczosFA.
             for (int64_t i = 0; i < d; ++i) {
-                if (alpha_j[i] < (T)0) this->ritz_clamped += 1;
+                if (alpha_j[i] < (T)0) {
+#pragma omp atomic
+                    this->ritz_clamped += 1;
+                }
                 c_j[i] = f(std::max(alpha_j[i], (T)0)) * Z_j[i * d + 0];
             }
 
@@ -353,7 +377,19 @@ public:
             // Q_j is n×d with column stride n*s (strided view into K buffer)
             blas::gemv(Layout::ColMajor, Op::NoTrans, n, d,
                        normb[j], K + j * n, n * s, v_j, 1, (T)0.0, out + j * n, 1);
+        };
+        // Exceptions must leave the OpenMP region on the calling thread.
+        std::exception_ptr failure;
+#pragma omp parallel for schedule(static)
+        for (int64_t j = 0; j < s; ++j) {
+            try {
+                evaluate(j);
+            } catch (...) {
+#pragma omp critical(rl_fa_evaluation_failure)
+                { if (!failure) failure = std::current_exception(); }
+            }
         }
+        if (failure) std::rethrow_exception(failure);
     }
 
     // ------------------------------------------------------------------

@@ -99,4 +99,17 @@ TEST_F(TestBlockLanczosFA, BlockFAearlyStopAppliesAtRunDepth) {
     delete[] G0; delete[] A; delete[] Bmat; delete[] out_stop; delete[] out_ref;
 }
 
+TEST_F(TestBlockLanczosFA, ApplyRequiresMatchingUnconsumedBasis) {
+    double diag[] = {1, 2}, B[] = {1, 0, 0, 1}, out[4];
+    linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::BlockLanczosFA<double> fa;
+    auto identity = [](double x) { return x; };
+    fa.run_lanczos(A, B, 2, 2, 1);
+    EXPECT_THROW(fa.apply_f(identity, 2, 1, 1, out), std::invalid_argument);
+    fa.apply_f(identity, 2, 2, 1, out);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[3], 2);
+    EXPECT_THROW(fa.apply_f(identity, 2, 2, 1, out), std::invalid_argument);
+}
+
 } // namespace

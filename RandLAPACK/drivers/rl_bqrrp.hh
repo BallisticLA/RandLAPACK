@@ -80,6 +80,10 @@ class BQRRP : public BQRRPalg<T, RNG> {
         ///     A[:, J] = QR,
         /// where Q and R are of size m-by-l and l-by-n, with rank_estimate(A) = l.
         /// Stores implict Q factor and explicit R factor in A's space (output formatted exactly like GEQP3).
+        /// If l < min(m, n), the output past l is what GEQP3 returns when the trailing block is exactly
+        /// zero: tau(l:min(m, n)) = 0 and A(l:m, l:n) = 0. The reflectors past l are then the identity
+        /// and R(l:min(m, n), :) is zero, so ungqr over all min(m, n) reflectors returns Q(:, 1:l) in its
+        /// first l columns.
         ///
         /// @param[in] m
         ///     The number of rows in the matrix A.
@@ -112,6 +116,9 @@ class BQRRP : public BQRRPalg<T, RNG> {
         ///     Stores k integer type pivot index entries.
         ///
         /// @return = 0: successful exit
+        ///         = 1: R_sk(0, 0) was zero, Inf or NaN (the block's sketch underflowed or overflowed, or A holds a
+        ///              NaN) while the block of A is not zero; BQRRP stops there as at a zero block, so rank counts
+        ///              only the columns factored before it
         ///
 
         int call(
@@ -129,15 +136,19 @@ class BQRRP : public BQRRPalg<T, RNG> {
         bool timing;
         RandBLAS::RNGState<RNG> state;
 
-        // CRITICAL: `rank` is only an **upper bound** on the numerical rank of the matrix.
-        // It's perfectly valid to set rank=n for an n-by-n zero-matrix.
+        // Size l of the output A[:, J] = Q(:, 1:l) * R(1:l, :): min(m, n) if no block is rank-deficient,
+        // otherwise the columns before the first rank-deficient block plus that block's estimated rank
+        // (0 for a block judged zero). It is an estimate, not a certificate.
         int64_t rank;
         int64_t block_size;
 
         // NB for orhr_col and gemqrt
         int64_t internal_nb;
 
-        // Naive rank estimation parameter;
+        // Relative tolerance of the rank decisions: a block is zero if no entry of its pivot column exceeds tol times
+        // the largest of A's first pivot column (every entry of the block, when the sketch's R_sk(0, 0) is zero, Inf
+        // or NaN); else its rank is the first i with |R_sk(i, i)| < tol * |R_sk(0, 0)|.
+        // The default is eps. For numerical rank, set tol above the rounding error in A, e.g. 1e-10 in double.
         T tol;
 
         // 10 entries - logs time for different portions of the algorithm
@@ -172,6 +183,14 @@ int BQRRP<T, RNG>::call(
     randlapack_require(!(A == nullptr && m > 0 && n > 0)) << "A buffer is null but m=" << m << " and n=" << n << " imply a nonempty matrix";
     randlapack_require(!(tau == nullptr && n > 0)) << "tau buffer is null but n=" << n << " > 0";
     randlapack_require(!(J == nullptr && n > 0)) << "J buffer is null but n=" << n << " > 0";
+
+    // An empty A has nothing to factor. Return before allocating anything, with the identity
+    // pivots that GEQP3 returns for an empty matrix.
+    if (std::min(m, n) == 0) {
+        this -> rank = 0;
+        std::iota(J, J + n, (int64_t) 1);
+        return 0;
+    }
 
     //-------TIMING VARS--------/
     steady_clock::time_point preallocation_t_start;
@@ -224,6 +243,9 @@ int BQRRP<T, RNG>::call(
     int64_t sampling_dimension = d;
     // An indicator for whether all entries in a given block are zero.
     bool block_zero            = true;
+    // Largest |entry| of A's first pivot column, taken at iteration 0. The zero-block threshold
+    // is tol * col_ref, so that the decision does not depend on the scale of A.
+    T col_ref                  = 0;
     // Rank of a block at a given iteration. If it changes, algorithm would iterate at the given iteration,
     // since the rest of the matrix must be zero.
     // Is equal to block size by default, needs to be updated if the block size has changed.
@@ -232,7 +254,7 @@ int BQRRP<T, RNG>::call(
     int64_t internal_nb        = this -> internal_nb;
 
     //*********************************POINTERS TO A BEGIN*********************************
-    // LDA for all of the below is m
+    // LDA for all of the below is lda
 
     // Pointer to the beginning of the original space of A.
     // Pointer to the beginning of A's "work zone," 
@@ -305,7 +327,7 @@ int BQRRP<T, RNG>::call(
     T* S = new T[d * m]();
     RandBLAS::DenseDist D(d, m);
     state = RandBLAS::fill_dense(D, S, state);
-    blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, d, n, m, (T) 1.0, S, d, A, m, (T) 0.0, A_sk, d);
+    blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, d, n, m, (T) 1.0, S, d, A, lda, (T) 0.0, A_sk, d);
     delete[] S;
 
     if(this -> timing) {
@@ -367,12 +389,16 @@ int BQRRP<T, RNG>::call(
 
         // Checking for the zero matrix post-pivoting is the best idea, 
         // as we would only need to check one column (pivoting moves the column with the largest norm upfront)
-        block_zero = true;
-        for (i = 0; i < rows; ++i) {
-            if (std::abs(A_work[i]) > std::numeric_limits<T>::epsilon()) {
+        if (iter == 0) {
+            for (i = 0; i < rows; ++i)
+                col_ref = std::max(col_ref, std::abs(A_work[i]));
+        }
+        // A NaN entry counts as nonzero. An Inf in the first pivot column makes the threshold Inf
+        // or NaN, so then no block is judged zero, and the Inf and NaN reach the output.
+        block_zero = std::isfinite(col_ref);
+        for (i = 0; block_zero && i < rows; ++i) {
+            if (!(std::abs(A_work[i]) <= this -> tol * col_ref))
                 block_zero = false;
-                break;
-            }
         }
         if(block_zero){
             // Zero leftover matrix, early termination
@@ -385,6 +411,21 @@ int BQRRP<T, RNG>::call(
                 RandLAPACK::util::col_swap(cols, cols, &J[curr_sz], J_buffer);
             }
 
+            // A zero, Inf or NaN R_sk(0, 0) means the sketch underflowed or overflowed, and its pivot says nothing
+            // about the block, so check the block of A itself. If it is not zero, report the failed sketch.
+            bool sketch_failed = false;
+            if (!(std::abs(A_sk[0]) > (T) 0 && std::isfinite(A_sk[0]))) {
+                for (int64_t jj = 0; !sketch_failed && jj < cols; ++jj)
+                    for (int64_t ii = 0; !sketch_failed && ii < rows; ++ii)
+                        sketch_failed = !(std::abs(A_work[ii + lda * jj]) <= this -> tol * col_ref);
+            }
+
+            // Past the rank, the reflectors become the identity and the trailing block of A zero.
+            if (this -> rank < std::min(m, n)) {
+                std::fill(&tau[this -> rank], &tau[std::min(m, n)], (T) 0.0);
+                lapack::laset(MatrixType::General, m - this -> rank, n - this -> rank, (T) 0.0, (T) 0.0, &A[lda * this -> rank + this -> rank], lda);
+            }
+
             delete[] J_buffer_lu;
             delete[] J_buffer;
             delete[] A_sk_const;
@@ -392,7 +433,7 @@ int BQRRP<T, RNG>::call(
             delete[] R_tall_qr;
             delete[] T_dat;
             delete[] Work2;
-            return 0;
+            return sketch_failed ? 1 : 0;
         }
 
         // Updating pivots
@@ -491,6 +532,10 @@ int BQRRP<T, RNG>::call(
             // Alternatively, instead of trmm + copy, we could perform a single gemm.
             // Compute R11 = R11_full(1:block_rank, :) * R_sk
             // R11_full is stored in R_tall_qr space, R_sk is stored in A_sk space.
+            // trmm reads all of R_tall_qr(0:block_rank, 0:b_sz); in a rank-deficient block, columns
+            // block_rank:b_sz still hold the previous iteration's R11 and must be zeroed.
+            if (block_rank < b_sz)
+                lapack::laset(MatrixType::General, block_rank, b_sz - block_rank, (T) 0.0, (T) 0.0, &R_tall_qr[b_sz_const * block_rank], b_sz_const);
             blas::trmm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, block_rank, b_sz, (T) 1.0, R_sk, d, R_tall_qr, b_sz_const);
 
             // Need to copy R11 over form R_tall_qr into the appropriate space in A.
@@ -521,26 +566,19 @@ int BQRRP<T, RNG>::call(
 
         // Performing apply_trans_q below.
         // Perform Q_full' * A_piv(:, b_sz:end) to find R12 and the new "current A."
-        // If block_rank != b_sz_const -> last iteration, no need to find the new "current A." 
         // A_piv (Work1) is a rows by cols - b_sz matrix, stored in space of the original A.
         // The first b_sz rows will represent R12.
         // The last rows-b_sz rows will represent the new A.
         // With that, everything is placed where it should be, no copies required.
         // Q is defined with block_rank elementary reflectors. 
+        // If block_rank != b_sz_const (last iteration), only the top block_rank rows (R12) are needed,
+        // but Q' must still be applied to all rows: each reflector spans rows 0:rows.
         // GEMQRT is a faster alternative to ORMQR, takes in the matrix T instead of vector tau.
         // Using QRF prevents us from using gemqrt unless matrix T was explicitly constructed.
-        if ((block_rank != b_sz_const)) {
-            if(this -> apply_trans_q == Subroutines::ApplyTransQ::gemqrt && (this -> qr_tall == Subroutines::QRTall::geqrt || this -> qr_tall == Subroutines::QRTall::cholqr)) {
-                lapack::gemqrt(Side::Left, Op::Trans, block_rank, cols - b_sz, block_rank, internal_nb, A_work, lda, T_dat, b_sz_const, Work1, lda);
-            } else {
-                lapack::ormqr(Side::Left, Op::Trans, block_rank, cols - b_sz, block_rank, A_work, lda, tau_sub, Work1, lda);
-            }
+        if(this -> apply_trans_q == Subroutines::ApplyTransQ::gemqrt && (this -> qr_tall == Subroutines::QRTall::geqrt || this -> qr_tall == Subroutines::QRTall::cholqr)) {
+            lapack::gemqrt(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, internal_nb, A_work, lda, T_dat, b_sz_const, Work1, lda);
         } else {
-            if(this -> apply_trans_q == Subroutines::ApplyTransQ::gemqrt && (this -> qr_tall == Subroutines::QRTall::geqrt || this -> qr_tall == Subroutines::QRTall::cholqr)) {
-                lapack::gemqrt(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, internal_nb, A_work, lda, T_dat, b_sz_const, Work1, lda);
-            } else {
-                lapack::ormqr(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, A_work, lda, tau_sub, Work1, lda);
-            }
+            lapack::ormqr(Side::Left, Op::Trans, rows, cols - b_sz, block_rank, A_work, lda, tau_sub, Work1, lda);
         }
         
         if(this -> timing) {
@@ -571,7 +609,15 @@ int BQRRP<T, RNG>::call(
         // permutation is in-place; only the `rank` field was bogus. Tests
         // for wide A were absent in the upstream test suite, masking this.
         if((curr_sz >= std::min(m, n)) || (block_rank != b_sz_const)) {
-            this -> rank = curr_sz;
+            // All earlier blocks were full rank; this one adds block_rank, which is < b_sz
+            // if the block is rank-deficient.
+            this -> rank = curr_sz - b_sz + block_rank;
+
+            // Past the rank, the reflectors become the identity and the trailing block of A zero.
+            if (this -> rank < std::min(m, n)) {
+                std::fill(&tau[this -> rank], &tau[std::min(m, n)], (T) 0.0);
+                lapack::laset(MatrixType::General, m - this -> rank, n - this -> rank, (T) 0.0, (T) 0.0, &A[lda * this -> rank + this -> rank], lda);
+            }
 
             if(this -> timing) {
                 total_t_stop = steady_clock::now();

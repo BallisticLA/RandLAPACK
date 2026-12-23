@@ -87,6 +87,10 @@ class BQRRP_GPU : public BQRRP_GPU_alg<T, RNG> {
         ///     A[:, J] = QR,
         /// where Q and R are of size m-by-k and k-by-n, with rank(A) = k.
         /// Stores implict Q factor and explicit R factor in A's space (output formatted exactly like GEQP3).
+        /// If k < min(m, n), the output past k is what GEQP3 returns when the trailing block is exactly
+        /// zero: tau(k:min(m, n)) = 0 and A(k:m, k:n) = 0. The reflectors past k are then the identity
+        /// and R(k:min(m, n), :) is zero, so ungqr over all min(m, n) reflectors returns Q(:, 1:k) in its
+        /// first k columns.
         ///
         /// @param[in] m
         ///     The number of rows in the matrix A.
@@ -135,13 +139,18 @@ class BQRRP_GPU : public BQRRP_GPU_alg<T, RNG> {
     public:
         bool timing;
         RandBLAS::RNGState<RNG> state;
+        // Size l of the output A[:, J] = Q(:, 1:l) * R(1:l, :): min(m, n) if no block is rank-deficient,
+        // otherwise the columns before the first rank-deficient block plus that block's estimated rank
+        // (0 for a block judged zero). It is an estimate, not a certificate.
         int64_t rank;
         int64_t block_size;
 
         // 15 entries - logs time for different portions of the algorithm
         std::vector<long> times;
 
-        // Naive rank estimation parameter;
+        // Relative tolerance of the rank decisions: a block is zero if no entry of its pivot column exceeds tol times
+        // the largest of A's first pivot column; else its rank is the first i with |R_sk(i, i)| < tol * |R_sk(0, 0)|.
+        // The default is eps. For numerical rank, set tol above the rounding error in A, e.g. 1e-10 in double.
         T tol;
 
         // Core subroutines options, controlled by user
@@ -160,6 +169,18 @@ int BQRRP_GPU<T, RNG>::call(
     T* tau,
     int64_t* J
 ){
+    // An empty A has nothing to factor. Return before allocating anything or creating the
+    // cuSOLVER handle, with the identity pivots that GEQP3 returns for an empty matrix. With no
+    // LU pivots to apply, LUQRCP_piv_process_gpu writes J = 1, ..., n.
+    if (std::min(m, n) == 0) {
+        this -> rank = 0;
+        if (n > 0) {
+            RandLAPACK::cuda_kernels::LUQRCP_piv_process_gpu(cudaStreamPerThread, (int64_t) 0, n, J, (int64_t*) nullptr);
+            cudaStreamSynchronize(cudaStreamPerThread);
+        }
+        return 0;
+    }
+
     steady_clock::time_point preallocation_t_start;
     steady_clock::time_point preallocation_t_stop;
     steady_clock::time_point qrcp_wide_t_start;
@@ -223,6 +244,9 @@ int BQRRP_GPU<T, RNG>::call(
     int64_t sampling_dimension = d;
     // An indicator for whether all entries in a given block are zero.
     bool block_zero = true;
+    // Largest |entry| of A's first pivot column, taken at iteration 0. The zero-block threshold
+    // is tol * col_ref, so that the decision does not depend on the scale of A.
+    T col_ref = 0;
     // Rank of a block at a given iteration. If it changes, algorithm would iterate at the given iteration,
     // since the rest of the matrix must be zero.
     // Is equal to block size by default, needs to be updated if the block size has changed.
@@ -297,6 +321,9 @@ int BQRRP_GPU<T, RNG>::call(
     // Eventually, will be used to store R11 (computed via trmm)
     T* R_tall_qr;
     cudaMallocAsync(&R_tall_qr, b_sz_const * b_sz_const * sizeof(T), strm);
+    // The trmm forming R11 reads the strictly lower triangle of R_tall_qr, which nothing else
+    // writes; it must start at zero, and cudaMallocAsync can return reused, nonzero memory.
+    cudaMemsetAsync(R_tall_qr, 0, b_sz_const * b_sz_const * sizeof(T), strm);
 
     // Buffer for Tau in GEQP3 and D in orhr_col, of size n.
     T* Work2;
@@ -312,8 +339,9 @@ int BQRRP_GPU<T, RNG>::call(
     // As you will see below, we use a special strategy to avoid performing explicit copies of 
     // A_sk and J.
     // This strategy would still require using buffers of size of the original data.
+    // A_copy_col_swap trades places with A, so it shares A's leading dimension lda.
     T* A_copy_col_swap;
-    cudaMallocAsync(&A_copy_col_swap, sizeof(T) * m * n, strm);
+    cudaMallocAsync(&A_copy_col_swap, sizeof(T) * lda * n, strm);
 
     T* A_sk_copy_col_swap;
     cudaMallocAsync(&A_sk_copy_col_swap, sizeof(T) * d * n, strm);
@@ -322,6 +350,14 @@ int BQRRP_GPU<T, RNG>::call(
     int64_t* J_copy_col_swap;
     cudaMallocAsync(&J_copy_col_swap, sizeof(int64_t) * n, strm);
     int64_t* J_copy_col_swap_work = J_copy_col_swap;
+
+    // Device results of the zero-block test and the rank estimate, copied back on strm.
+    T* col_ref_device;
+    cudaMallocAsync(&col_ref_device, sizeof(T), strm);
+    bool* block_zero_device;
+    cudaMallocAsync(&block_zero_device, sizeof(bool), strm);
+    int64_t* block_rank_device;
+    cudaMallocAsync(&block_rank_device, sizeof(int64_t), strm);
     
     //*******************POINTERS TO DATA REQUIRING ADDITIONAL STORAGE END*******************
     cudaStreamSynchronize(strm);
@@ -338,10 +374,9 @@ int BQRRP_GPU<T, RNG>::call(
         b_sz = std::min(this->block_size, std::min(m, n) - curr_sz);
         block_rank = b_sz;
 
-        // Zero-out data - may not be necessary
-        cudaMemsetAsync(J_buffer_lu, (T) 0.0, std::min(d, n), strm);
-        cudaMemsetAsync(J_buffer,    (T) 0.0, n, strm);
-        cudaMemsetAsync(Work2,       (T) 0.0, n, strm);
+        // J_buffer_lu, J_buffer and Work2 need no clearing: getrf writes the pivots that
+        // LUQRCP_piv_process_gpu reads, that kernel writes J_buffer(0:cols) before anything reads it,
+        // and Work2 is read only as the sign vector D, after orhr_col_gpu writes it.
 
 
         if(this -> timing) {
@@ -409,7 +444,6 @@ int BQRRP_GPU<T, RNG>::call(
         // Need to premute trailing columns of the full R-factor.
         // Remember that the R-factor is stored the upper-triangular portion of A.
         // Pivoting the trailing R and the ``current'' A.      
-        // The copy of A operation is done on a separete stream. If it was not, it would have been done here.  
         
         if(this -> timing) {
             nvtxRangePop();
@@ -442,8 +476,14 @@ int BQRRP_GPU<T, RNG>::call(
         
         // Checking for the zero matrix post-pivoting is the best idea, 
         // as we would only need to check one column (pivoting moves the column with the largest norm upfront)
-        block_zero = true;
-        RandLAPACK::cuda_kernels::all_of(strm, rows, std::numeric_limits<T>::epsilon(), A_work, block_zero);
+        if (iter == 0) {
+            RandLAPACK::cuda_kernels::max_abs_async(strm, rows, A_work, col_ref_device);
+            cudaMemcpyAsync(&col_ref, col_ref_device, sizeof(T), cudaMemcpyDeviceToHost, strm);
+            cudaStreamSynchronize(strm);
+        }
+        // A NaN entry counts as nonzero, and an Inf in the first pivot column (col_ref Inf) judges
+        // no block zero, so the Inf and NaN reach the output.
+        block_zero = RandLAPACK::cuda_kernels::block_is_zero_async(strm, rows, this -> tol, col_ref, A_work, block_zero_device);
         if(block_zero){
             // Need to update the pivot vector, same as below.
             if(iter == 0) {
@@ -500,6 +540,11 @@ int BQRRP_GPU<T, RNG>::call(
                     }
                 }
             }
+            // Past the rank, the reflectors become the identity and the trailing block of A zero.
+            if (this -> rank < std::min(m, n)) {
+                cudaMemsetAsync(&tau[this -> rank], 0, (std::min(m, n) - this -> rank) * sizeof(T), strm);
+                cudaMemset2DAsync(&A[lda * this -> rank + this -> rank], lda * sizeof(T), 0, (m - this -> rank) * sizeof(T), n - this -> rank, strm);
+            }
             lapack_queue.sync();
 
             cudaFree(A_sk_trans);
@@ -510,10 +555,14 @@ int BQRRP_GPU<T, RNG>::call(
             cudaFree(A_copy_col_swap);
             cudaFree(A_sk_copy_col_swap);
             cudaFree(J_copy_col_swap);
+            cudaFree(col_ref_device);
+            cudaFree(block_zero_device);
+            cudaFree(block_rank_device);
 
             // Freeing workspace info variables
             blas::device_free(d_info, lapack_queue);
             cudaFree(d_info_cusolver);
+            cusolverDnDestroy(cusolverH);
             blas::device_free(d_work_getrf, lapack_queue);
             blas::device_free(d_work_geqrf, lapack_queue);
 
@@ -524,6 +573,11 @@ int BQRRP_GPU<T, RNG>::call(
                     blas::device_free(d_work_geqrf_opt, lapack_queue);
                 }
             }
+            // End the open NVTX ranges, piv_A (with timing on) and this iteration's, so that the caller's
+            // ranges stay balanced.
+            if(this -> timing)
+                nvtxRangePop();
+            nvtxRangePop();
             return 0;
         }
         
@@ -539,7 +593,9 @@ int BQRRP_GPU<T, RNG>::call(
         // If this happens, we will terminate at the end of the current iteration.
         // If the internal_nb, used in gemqrt and orhr_col is larger than the updated block_rank, it would need to be updated as well.
         // Updating block_rank affects the way the preconditioning is done, which, in its turn, affects CholQR, ORHR_COL, updating A and updating R.
-        RandLAPACK::cuda_kernels::naive_rank_est(strm, b_sz, this -> tol, R_sk, d, block_rank);
+        RandLAPACK::cuda_kernels::naive_rank_est_async(strm, b_sz, this -> tol, R_sk, d, block_rank_device);
+        cudaMemcpyAsync(&block_rank, block_rank_device, sizeof(int64_t), cudaMemcpyDeviceToHost, strm);
+        cudaStreamSynchronize(strm);
 
         if(this -> timing) {
             cudaStreamSynchronize(strm);
@@ -560,7 +616,6 @@ int BQRRP_GPU<T, RNG>::call(
                 nvtxRangePop();
                 updating_J_t_stop  = steady_clock::now();
                 updating_J_t_dur  += duration_cast<microseconds>(updating_J_t_stop - updating_J_t_start).count();
-                nvtxRangePushA("update_R");
             }
         } else {
             if(this -> timing) {
@@ -643,7 +698,7 @@ int BQRRP_GPU<T, RNG>::call(
             // It would have been really nice to store T right above Q, but without using extra space,
             // it would result in us loosing the first lower-triangular b_sz by b_sz portion of implicitly-stored Q.
             // Filling T without ever touching its lower-triangular space would be a nice optimization for orhr_col routine.
-            // This routine is defined in LAPACK 3.9.0. At the moment, LAPACK++ fails to invoke the newest Accelerate library.
+            // This routine is defined in LAPACK 3.9.0.
             // Q is defined with block_rank elementary reflectors.
             RandLAPACK::cuda_kernels::orhr_col_gpu(strm, rows, block_rank, A_work, lda, &tau[curr_sz], Work2);  
 
@@ -664,6 +719,10 @@ int BQRRP_GPU<T, RNG>::call(
             // Alternatively, instead of trmm + copy, we could perform a single gemm.
             // Compute R11 = R11_full(1:block_rank, :) * R_sk
             // R11_full is stored in R_tall_qr space, R_sk is stored in A_sk space.
+            // trmm reads all of R_tall_qr(0:block_rank, 0:b_sz); in a rank-deficient block, columns
+            // block_rank:b_sz still hold the previous iteration's R11 and must be zeroed.
+            if (block_rank < b_sz)
+                cudaMemset2DAsync(&R_tall_qr[b_sz_const * block_rank], b_sz_const * sizeof(T), 0, block_rank * sizeof(T), b_sz - block_rank, strm);
             blas::trmm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, block_rank, b_sz, (T) 1.0, R_sk, d, R_tall_qr, b_sz_const, lapack_queue);
             // Need to copy R11 over form R_tall_qr into the appropriate space in A.
             // We cannot avoid this copy, since trmm() assumes R_tall_qr is a square matrix.
@@ -685,6 +744,8 @@ int BQRRP_GPU<T, RNG>::call(
             // For a skeptical reviewer, note: this is NOT related to a synch barrier.
             //if(iter == 0) {
                 lapack::geqrf_work_size_bytes(rows, b_sz, A_work, lda, &d_size_geqrf_opt, &h_size_geqrf_opt, lapack_queue);
+                // Free the previous iteration's workspace before allocating this one's.
+                blas::device_free(d_work_geqrf_opt, lapack_queue);
                 d_work_geqrf_opt = blas::device_malloc< char >( d_size_geqrf_opt, lapack_queue );
                 // Below shoudl not be necessary
                 //std::vector<char> h_work_geqrf_vector_opt( h_size_geqrf_opt );
@@ -714,27 +775,17 @@ int BQRRP_GPU<T, RNG>::call(
             apply_transq_t_start = steady_clock::now();
         }
 
-        if (block_rank != b_sz_const) {
-            if (iter == 0) {
-                // Compute optimal workspace size
-                RandLAPACK::cuda_kernels::cusolver_ormqr_buffer_size(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, block_rank, cols - b_sz, block_rank, A_work, lda, &tau[iter * b_sz], Work1, lda, &lwork_ormqr);
-                // Allocate workspace
-                cudaMalloc(reinterpret_cast<void **>(&d_work_ormqr), sizeof(T) * lwork_ormqr);
-            }
-            RandLAPACK::cuda_kernels::cusolver_ormqr(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, block_rank, cols - b_sz, block_rank, A_work, lda, &tau[iter * b_sz], Work1, lda, d_work_ormqr, lwork_ormqr, d_info_cusolver);
-            // Synchronization required after using cusolver
-            cudaStreamSynchronize(strm);
-        } else {
-            if (iter == 0) {
-                // Compute optimal workspace size
-                RandLAPACK::cuda_kernels::cusolver_ormqr_buffer_size(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[iter * b_sz], Work1, lda, &lwork_ormqr);
-                // Allocate workspace
-                cudaMalloc(reinterpret_cast<void **>(&d_work_ormqr), sizeof(T) * lwork_ormqr);
-            }
-            RandLAPACK::cuda_kernels::cusolver_ormqr(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[iter * b_sz], Work1, lda, d_work_ormqr, lwork_ormqr, d_info_cusolver);
-            // Synchronization required after using cusolver
-            cudaStreamSynchronize(strm);
+        // If block_rank != b_sz_const (last iteration), only the top block_rank rows (R12) are needed,
+        // but Q' must still be applied to all rows: each reflector spans rows 0:rows.
+        if (iter == 0) {
+            // Compute optimal workspace size
+            RandLAPACK::cuda_kernels::cusolver_ormqr_buffer_size(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, &lwork_ormqr);
+            // Allocate workspace
+            cudaMalloc(reinterpret_cast<void **>(&d_work_ormqr), sizeof(T) * lwork_ormqr);
         }
+        RandLAPACK::cuda_kernels::cusolver_ormqr(cusolverH, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, rows, cols - b_sz, block_rank, A_work, lda, &tau[curr_sz], Work1, lda, d_work_ormqr, lwork_ormqr, d_info_cusolver);
+        // Synchronization required after using cusolver
+        cudaStreamSynchronize(strm);
 
         if(this -> timing) {
             cudaStreamSynchronize(strm);
@@ -766,7 +817,9 @@ int BQRRP_GPU<T, RNG>::call(
         // exercised wide A (all GPU tests are tall 5000 x 2800 or square
         // 1000 x 1000), so this bug was undetected.
         if((curr_sz >= std::min(m, n)) || (block_rank != b_sz_const)) {
-            this -> rank = curr_sz;
+            // All earlier blocks were full rank; this one adds block_rank, which is < b_sz
+            // if the block is rank-deficient.
+            this -> rank = curr_sz - b_sz + block_rank;
             // Bug fix (wide A): the existing trailing-copy gating
             // `iter != maxiter - 1` is wrong for wide A at full completion.
             // It was meant to skip the copy when terminating at the very
@@ -824,6 +877,11 @@ int BQRRP_GPU<T, RNG>::call(
                     }
                 }
             }
+            // Past the rank, the reflectors become the identity and the trailing block of A zero.
+            if (this -> rank < std::min(m, n)) {
+                cudaMemsetAsync(&tau[this -> rank], 0, (std::min(m, n) - this -> rank) * sizeof(T), strm);
+                cudaMemset2DAsync(&A[lda * this -> rank + this -> rank], lda * sizeof(T), 0, (m - this -> rank) * sizeof(T), n - this -> rank, strm);
+            }
             lapack_queue.sync();
 
             if(this -> timing) {
@@ -876,10 +934,14 @@ int BQRRP_GPU<T, RNG>::call(
             cudaFree(A_copy_col_swap);
             cudaFree(A_sk_copy_col_swap); 
             cudaFree(J_copy_col_swap);
+            cudaFree(col_ref_device);
+            cudaFree(block_zero_device);
+            cudaFree(block_rank_device);
 
             // Freeing workspace info variables
             blas::device_free(d_info, lapack_queue);
             cudaFree(d_info_cusolver);
+            cusolverDnDestroy(cusolverH);
             blas::device_free(d_work_getrf, lapack_queue);
             blas::device_free(d_work_geqrf, lapack_queue);
 
@@ -887,6 +949,8 @@ int BQRRP_GPU<T, RNG>::call(
             if(this -> qr_tall != GPUSubroutine::QRTall::cholqr){
                 blas::device_free(d_work_geqrf_opt, lapack_queue);
             }
+            // End this iteration's NVTX range, so that the caller's ranges stay balanced.
+            nvtxRangePop();
             return 0;
         }
         if(this -> timing) {
