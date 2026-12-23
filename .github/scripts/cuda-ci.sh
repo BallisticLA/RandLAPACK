@@ -147,9 +147,9 @@ cmd_build() {  # <cuda-archs> <deps-prefix> <build-root> [benchmarks]
         -DRandom123_DIR="$deps/Random123-install/include/" \
         -DCMAKE_INSTALL_PREFIX="$root/RandLAPACK-install" \
         -DBUILD_TESTS=OFF
-    # RequireCUDA=ON goes on without CUDA if CMake cannot find it; this lane
-    # must not.
-    grep -q '^CMAKE_CUDA_COMPILER:' "$build/CMakeCache.txt" \
+    # Agentbox sets CMAKE_CUDA_COMPILER outside the cache. In this fresh
+    # build tree, check that CMake generated the CUDA compiler file.
+    compgen -G "$build/CMakeFiles/*/CMakeCUDACompiler.cmake" > /dev/null \
         || die "CMake configured RandLAPACK without CUDA."
     cmake --build "$build" --target RandLAPACK_tests_gpu RandLAPACK_tests_gpu_ptds
 
