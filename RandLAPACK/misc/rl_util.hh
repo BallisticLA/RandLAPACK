@@ -8,6 +8,7 @@
 #include <iostream>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <algorithm>
 #include <vector>
 #include <cstdint>
@@ -710,6 +711,29 @@ void sparse_to_dense_summing_duplicates(
     T *dense_mat
 ) {
     sparse_to_dense(sp_mat, layout, dense_mat);
+}
+
+/// Symmetrize A in place by AVERAGING with its transpose:
+///   A := (A + A^T) / 2,    n x n column-major, leading dim lda.
+///
+/// This is deliberately NOT the same operation as `RandBLAS::symmetrize`,
+/// which REFLECTS one triangle onto the other (copy upper->lower or vice
+/// versa per a Uplo argument). Use this averaging variant when BOTH
+/// triangles carry independent, meaningful floating-point error and you want
+/// the symmetric part rather than to trust a single triangle. Two such cases
+/// here: the Nystrom Gram G = Omega^T Y (theoretically symmetric, but the two
+/// triangles differ at the ~eps level after the GEMM) and the block
+/// Lanczos-FA block A_step = Q_step^T A Q_step before syevd. When you instead
+/// just need to populate a missing triangle, prefer RandBLAS::symmetrize.
+template <typename T>
+void symmetrize(int64_t n, T* A, int64_t lda) {
+    for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = j + 1; i < n; ++i) {
+            T avg = std::midpoint(A[i + j * lda], A[j + i * lda]);
+            A[i + j * lda] = avg;
+            A[j + i * lda] = avg;
+        }
+    }
 }
 
 } // end namespace util
