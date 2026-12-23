@@ -19,9 +19,9 @@ then one row per (run, block width, kappa, candidate):
 
   orth_err = ||Q'Q - I||_F
   res_err  = ||A - Q (Q'A)||_F / ||A||_F, with Q'A standing in for each candidate's own R
-             (HQRQ and CholQRQ return Q only, so all four are scored alike)
-  status   = the candidate's return code; nonzero is a breakdown, recorded with both
-             metrics at -1
+             (orth::hqr and orth::cholqr return Q only, so all four are scored alike)
+  status   = the candidate's return code (a RandLAPACK::Status for hqr and cholqr); nonzero
+             is a breakdown, recorded with both metrics at -1
 
 Usage:
   ABRIK_orth_pilot <precision> <output_dir> <l> <num_runs> <num_block_sizes> <b...>
@@ -74,13 +74,13 @@ static int run_candidate(const std::string &name, int64_t l, int64_t b, const T*
                          T* R, RandBLAS::RNGState<RNG> &state, T &orth, T &res) {
     std::copy(A, A + l * b, Q);
     int status = 0;
+    // R (b x b) is scratch for the orthonormalizers until Q'A overwrites it.
     if (name == "hqr") {
-        status = RandLAPACK::HQRQ<T>(false, false).call(l, b, Q);
+        status = (int) RandLAPACK::orth::hqr(l, b, Q, l, R);
     } else if (name == "cholqr" || name == "cholqr2") {
-        RandLAPACK::CholQRQ<T> chol(false, false);
-        status = chol.call(l, b, Q);
+        status = (int) RandLAPACK::orth::cholqr(l, b, Q, l, R);
         if (status == 0 && name == "cholqr2")
-            status = chol.call(l, b, Q);
+            status = (int) RandLAPACK::orth::cholqr(l, b, Q, l, R);
     } else if (name == "cqrrt") {
         RandLAPACK::CQRRT<T, RNG> cqrrt(false, std::numeric_limits<T>::epsilon());
         std::fill(R, R + b * b, (T) 0);

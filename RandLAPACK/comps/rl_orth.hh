@@ -3,12 +3,154 @@
 #include "rl_blaspp.hh"
 #include "rl_lapackpp.hh"
 #include "rl_util.hh"
+#include "rl_exceptions.hh"
+#include "rl_memory.hh"
+#include "rl_status.hh"
 
-#include <RandBLAS.hh>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <vector>
+#include <limits>
 
 namespace RandLAPACK {
+
+/// How a basis is orthonormalized (the range finder's output, QB's new blocks).
+enum class OrthMethod {
+    cholqr,  ///< Cholesky QR: one SYRK, POTRF and TRSM. Fails on a numerically rank-deficient input.
+    hqr      ///< Householder QR (GEQRF, then UNGQR forms Q).
+};
+
+/// How the iterates of a power iteration are kept well conditioned between passes.
+enum class StabMethod {
+    none,    ///< no stabilization
+    cholqr,  ///< as OrthMethod::cholqr
+    hqr,     ///< as OrthMethod::hqr
+    plu      ///< LU with partial pivoting, keeping the row-permuted unit lower factor; not orthonormal
+};
+
+namespace orth {
+
+inline void validate(OrthMethod method) {
+    randlapack_require(method == OrthMethod::cholqr || method == OrthMethod::hqr)
+        << "invalid OrthMethod value " << static_cast<int>(method);
+}
+
+inline void validate(StabMethod method) {
+    randlapack_require(method == StabMethod::none || method == StabMethod::cholqr
+                       || method == StabMethod::hqr || method == StabMethod::plu)
+        << "invalid StabMethod value " << static_cast<int>(method);
+}
+
+/// Elements of T scratch that orthonormalize needs for k columns.
+inline int64_t scratch_size(OrthMethod method, int64_t k) {
+    validate(method);
+    return method == OrthMethod::cholqr ? util::checked_mul(k, k) : k;
+}
+
+/// Elements of T scratch that stabilize needs for k columns.
+inline int64_t scratch_size(StabMethod method, int64_t k) {
+    validate(method);
+    if (method == StabMethod::cholqr) return util::checked_mul(k, k);
+    return method == StabMethod::hqr ? k : 0;
+}
+
+/// Pivots that stabilize needs for k columns.
+inline int64_t pivot_size(StabMethod method, int64_t k) {
+    validate(method);
+    return method == StabMethod::plu ? k : 0;
+}
+
+namespace internal {
+template <typename T>
+void check_args(int64_t m, int64_t k, const T* A, int64_t lda) {
+    randlapack_require(k >= 0 && m >= k) << "need m >= k >= 0, got m=" << m << ", k=" << k;
+    randlapack_require(lda >= std::max<int64_t>(1, m)) << "lda=" << lda << " < max(1, m=" << m << ")";
+    randlapack_require(k == 0 || A != nullptr) << "A is null";
+}
+} // namespace internal
+
+/// Overwrites the m-by-k matrix A (m >= k, leading dimension lda) with the Q factor of its Cholesky QR.
+/// R is k*k scratch and holds the triangular factor on return.
+///
+/// Returns CholeskyFailure when POTRF meets a nonpositive or non-finite pivot (A is then unchanged).
+/// With cond_check, also returns OrthogonalizationFailure, leaving A unchanged, when cond(R) exceeds
+/// 1/sqrt(eps): Q would then be far from orthonormal. verbose prints that condition number.
+template <typename T>
+Status cholqr(int64_t m, int64_t k, T* A, int64_t lda, T* R, bool cond_check = false, bool verbose = false) {
+    internal::check_args(m, k, A, lda);
+    if (k == 0) return Status::Success;
+    randlapack_require(R != nullptr) << "scratch R is null";
+    blas::syrk(Layout::ColMajor, Uplo::Upper, Op::Trans, k, m, (T) 1.0, A, lda, (T) 0.0, R, k);
+    if (lapack::potrf(Uplo::Upper, k, R, k) != 0)
+        return Status::CholeskyFailure;
+    // Some LAPACKs factor a NaN Gram without reporting it.
+    for (int64_t j = 0; j < k; ++j)
+        if (!std::isfinite(R[j + j * k]))
+            return Status::CholeskyFailure;
+    if (cond_check) {
+        // cond_num_check reads the whole square; POTRF left the strict lower triangle unset.
+        util::get_U(k, k, R, k);
+        if (util::cond_num_check(k, k, R, verbose) > (1 / std::sqrt(std::numeric_limits<T>::epsilon())))
+            return Status::OrthogonalizationFailure;
+    }
+    blas::trsm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, m, k, (T) 1.0, R, k, A, lda);
+    return Status::Success;
+}
+
+/// Overwrites the m-by-k matrix A (m >= k, leading dimension lda) with the Q factor of its Householder
+/// QR. tau is k scratch.
+template <typename T>
+Status hqr(int64_t m, int64_t k, T* A, int64_t lda, T* tau) {
+    internal::check_args(m, k, A, lda);
+    if (k == 0) return Status::Success;
+    randlapack_require(tau != nullptr) << "scratch tau is null";
+    lapack::geqrf(m, k, A, lda, tau);
+    lapack::ungqr(m, k, k, A, lda, tau);
+    return Status::Success;
+}
+
+/// Overwrites the m-by-k matrix A (m >= k, leading dimension lda) with the row-permuted unit lower
+/// factor P*L of its partially pivoted LU. ipiv is k scratch. The columns span A's range but are not
+/// orthonormal.
+template <typename T>
+Status plu(int64_t m, int64_t k, T* A, int64_t lda, int64_t* ipiv) {
+    internal::check_args(m, k, A, lda);
+    if (k == 0) return Status::Success;
+    randlapack_require(ipiv != nullptr) << "scratch ipiv is null";
+    // A positive GETRF info means U is singular; U is discarded and L remains valid, so it is not a
+    // failure here. LAPACK++ throws for a negative info.
+    lapack::getrf(m, k, A, lda, ipiv);
+    lapack::laset(lapack::MatrixType::Upper, m, k, (T) 0.0, (T) 1.0, A, lda);
+    lapack::laswp(k, A, lda, 1, k, ipiv, 1);
+    return Status::Success;
+}
+
+/// Orthonormalizes the m-by-k matrix A in place with method; work holds scratch_size(method, k)
+/// elements. cond_check and verbose apply to cholqr.
+template <typename T>
+Status orthonormalize(OrthMethod method, int64_t m, int64_t k, T* A, int64_t lda, T* work,
+                      bool cond_check = false, bool verbose = false) {
+    validate(method);
+    if (method == OrthMethod::cholqr)
+        return cholqr(m, k, A, lda, work, cond_check, verbose);
+    return hqr(m, k, A, lda, work);
+}
+
+/// Stabilizes the m-by-k matrix A in place with method; work holds scratch_size(method, k) elements
+/// and ipiv pivot_size(method, k). cond_check and verbose apply to cholqr.
+template <typename T>
+Status stabilize(StabMethod method, int64_t m, int64_t k, T* A, int64_t lda, T* work, int64_t* ipiv,
+                 bool cond_check = false, bool verbose = false) {
+    validate(method);
+    switch (method) {
+        case StabMethod::cholqr: return cholqr(m, k, A, lda, work, cond_check, verbose);
+        case StabMethod::hqr:    return hqr(m, k, A, lda, work);
+        case StabMethod::plu:    return plu(m, k, A, lda, ipiv);
+        default:                 return Status::Success;
+    }
+}
+
+} // namespace orth
 
 template <typename T>
 class Stabilization {
@@ -22,211 +164,53 @@ class Stabilization {
         ) = 0;
 };
 
+// Orthogonalizer objects for SYRF, REVD2 and the Nystrom preconditioner, which take one as a template
+// argument. Each call allocates its scratch and returns 0 on success, 1 otherwise; new code calls the
+// functions in RandLAPACK::orth.
+
+/// Cholesky QR, Q factor only (orth::cholqr).
 template <typename T>
 class CholQRQ : public Stabilization<T> {
     public:
+        CholQRQ(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        CholQRQ(bool c_check, bool verb) {
-            cond_check = c_check;
-            verbose = verb;
-            chol_fail = false;
-        };
+        int call(int64_t m, int64_t k, T* A) override {
+            auto R = util::make_buffer<T>(util::checked_mul(k, k));
+            return orth::cholqr(m, k, A, m, R.get(), cond_check, verbose) == Status::Success ? 0 : 1;
+        }
 
-        /// Performs Cholesky QR factorization. Outputs the Q-factor only.
-        /// Optionally checks the condition number of R-factor before computing the Q-factor.
-        ///
-        /// Templated for `float` and `double` types.
-        ///
-        /// @param[in] m
-        ///     The number of rows in the matrix Q.
-        ///
-        /// @param[in] k
-        ///     The number of columns in the matrix Q.
-        ///
-        /// @param[in] A
-        ///     The m-by-k matrix, stored in a column-major format.
-        ///
-        /// @param[out] A
-        ///     Overwritten with an orthogonal Q-factor.
-        ///
-        ///
-        /// @return = 0: successful exit
-        ///
-        int call(
-            int64_t m,
-            int64_t k,
-            T* A
-        );
-
-    public:
-        bool chol_fail;
         bool cond_check;
         bool verbose;
 };
 
-// -----------------------------------------------------------------------------
-template <typename T>
-int CholQRQ<T>::call(
-    int64_t m,
-    int64_t k,
-    T* A
-){
-
-    T* A_gram  = new T[k * k]();
-
-    // Find normal equation Q'Q - Just the upper triangular portion
-    blas::syrk(Layout::ColMajor, Uplo::Upper, Op::Trans, k, m, (T) 1.0, A, m, (T) 0.0, A_gram, k);
-
-    // Positive definite cholesky factorization
-    if (lapack::potrf(Uplo::Upper, k, A_gram, k)) {
-        this->chol_fail = true; // scheme failure
-        delete[] A_gram;
-        return 1;
-    }
-
-    // Scheme may succeed, but output garbage
-    if(this->cond_check) {
-        if(util::cond_num_check(k, k, A_gram, this->verbose) > (1 / std::sqrt(std::numeric_limits<T>::epsilon()))){
-                delete[] A_gram;
-                return 1;
-        }
-    }
-
-    blas::trsm(Layout::ColMajor, Side::Right, Uplo::Upper, Op::NoTrans, Diag::NonUnit, m, k, (T) 1.0, A_gram, k, A, m);
-    delete[] A_gram;
-    return 0;
-}
-
+/// Householder QR, Q factor only (orth::hqr).
 template <typename T>
 class HQRQ : public Stabilization<T> {
     public:
+        HQRQ(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        HQRQ(bool c_check, bool verb) {
-            cond_check = c_check;
-            verbose = verb;
-        };
+        int call(int64_t m, int64_t k, T* A) override {
+            auto tau = util::make_buffer<T>(k);
+            return orth::hqr(m, k, A, m, tau.get()) == Status::Success ? 0 : 1;
+        }
 
-        /// Performs a Householder QR factorization. Outputs the Q-factor only.
-        /// Uses UNGQR() to form Q explicitly.
-        ///
-        /// Templated for `float` and `double` types.
-        ///
-        /// @param[in] m
-        ///     The number of rows in the matrix A.
-        ///
-        /// @param[in] n
-        ///     The number of columns in the matrix A.
-        ///
-        /// @param[in] A
-        ///     The m-by-n matrix, stored in a column-major format.
-        ///
-        /// @param[in] tau
-        ///     Buffer for the scalar factor array.
-        ///
-        /// @param[out] A
-        ///     Overwritten explicitly with an orthogonal Q-factor.
-        ///
-        /// @return = 0: successful exit
-        ///
-
-        int call(
-            int64_t m,
-            int64_t k,
-            T* A
-        );
-
-    public:
         bool cond_check;
         bool verbose;
 };
 
-// -----------------------------------------------------------------------------
-template <typename T>
-int HQRQ<T>::call(
-    int64_t m,
-    int64_t n,
-    T* A
-) {
-    // Done via regular LAPACK's QR
-    // tau The vector tau of length min(m,n). The scalar factors of the elementary reflectors (see Further Details).
-    // tau needs to be a vector of all 2's by default
-
-    T* tau  = new T[n]();
-
-    if(lapack::geqrf(m, n, A, m, tau)) {
-        delete[] tau;
-        return 1; // Failure condition
-    }
-
-    lapack::ungqr(m, n, n, A, m, tau);
-    delete[] tau;
-    return 0;
-}
-
+/// Partially pivoted LU, row-permuted L factor only (orth::plu).
 template <typename T>
 class PLUL : public Stabilization<T> {
     public:
+        PLUL(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        PLUL(bool c_check, bool verb) {
-            this->cond_check = c_check;
-            this->verbose = verb;
-        };
+        int call(int64_t m, int64_t k, T* A) override {
+            auto ipiv = util::make_buffer<int64_t>(k);
+            return orth::plu(m, k, A, m, ipiv.get()) == Status::Success ? 0 : 1;
+        }
 
-        /// Performs an unpivoted LU factorization. Outputs the L-factor only.
-        /// Uses L-extraction routine and LASWP().
-        ///
-        /// Templated for `float` and `double` types.
-        ///
-        /// @param[in] m
-        ///     The number of rows in the matrix A.
-        ///
-        /// @param[in] n
-        ///     The number of columns in the matrix A.
-        ///
-        /// @param[in] A
-        ///     The m-by-n matrix, stored in a column-major format.
-        ///
-        /// @param[in] ipiv
-        ///     Buffer for the pivot vector.
-        ///
-        /// @param[out] A
-        ///     Overwritten by the lower-triangular factor L with interchanged rows,
-        ///     L[ipiv,:].
-        ///
-        /// @return = 0: successful exit
-        ///
-        int call(
-            int64_t m,
-            int64_t k,
-            T* A
-        );
-
-    public:
         bool cond_check;
         bool verbose;
 };
-
-
-// -----------------------------------------------------------------------------
-template <typename T>
-int PLUL<T>::call(
-    int64_t m,
-    int64_t n,
-    T* A
-){
-    int64_t* ipiv  = new int64_t[n]();
-
-    // A positive exit code from GETRF means the U-factor is singular; the
-    // factorization itself is still valid, and this routine discards U
-    // anyway, so it is not a failure here. LAPACK++ throws on
-    // its own for invalid arguments (info < 0).
-    lapack::getrf(m, n, A, m, ipiv);
-
-    util::get_L(m, n, A, 1);
-    lapack::laswp(n, A, m, 1, n, ipiv, 1);
-
-    delete[] ipiv;
-    return 0;
-}
 
 } // end namespace RandLAPACK
