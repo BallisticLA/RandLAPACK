@@ -57,4 +57,29 @@ TEST_F(TestLanczosFA, ScalarLanczosFAMatchesExact) {
     delete[] G0; delete[] A; delete[] Bmat; delete[] ref;
 }
 
+TEST_F(TestLanczosFA, ApplyChecksBasisAndPropagatesWorkerExceptions) {
+    double diag[] = {-1, -2}, B[] = {1, 0, 0, 1}, out[4];
+    linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::LanczosFA<double> fa;
+    auto identity = [](double x) { return x; };
+    EXPECT_THROW(fa.apply_f(identity, 2, 2, 1, out), std::invalid_argument);
+    EXPECT_THROW(fa.run_lanczos(A, B, 3, 2, 1), std::invalid_argument);
+    fa.run_lanczos(A, B, 2, 2, 1);
+    EXPECT_THROW(fa.apply_f(identity, 2, 1, 1, out), std::invalid_argument);
+    auto fail = [](double) -> double { throw std::domain_error("outside domain"); };
+    EXPECT_THROW(fa.apply_f(fail, 2, 2, 1, out), std::domain_error);
+    fa.ritz_clamped = 0;
+    fa.apply_f(identity, 2, 2, 1, out);
+    EXPECT_EQ(fa.ritz_clamped, 2);
+    for (double x : out) EXPECT_EQ(x, 0);
+}
+
+TEST_F(TestLanczosFA, NormalizesTinyColumnsWithoutOverflow) {
+    double diag[] = {1}, B[] = {std::numeric_limits<double>::min() / 8}, out[1];
+    linops::DiagSymLinOp<double> A(1, diag);
+    RandLAPACK::LanczosFA<double> fa;
+    fa.call(A, B, 1, 1, [](double x) { return x; }, 1, out);
+    EXPECT_EQ(out[0], B[0]);
+}
+
 } // namespace

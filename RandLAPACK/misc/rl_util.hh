@@ -8,6 +8,7 @@
 #include <iostream>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <algorithm>
 #include <vector>
 #include <cstdint>
@@ -291,21 +292,6 @@ inline void col_swap(
 
 /// Checks if the given size is larger than available. 
 /// If so, resizes the vector.
-/// Raw-pointer overload of upsize: grow a heap buffer to at least
-/// `needed` elements, reallocating via new/delete[]. Existing contents
-/// are not preserved (this is for working buffers that the caller
-/// re-fills on every call). Pulled from the funnystrompp branch where
-/// it was named util::resize; renamed here to match the std::vector
-/// overload above.
-template <typename T>
-void upsize(T*& buf, int64_t& buf_sz, int64_t needed) {
-    if (needed > buf_sz) {
-        delete[] buf;
-        buf = new T[needed];
-        buf_sz = needed;
-    }
-}
-
 template <typename T>
 T* upsize(
     int64_t target_sz,
@@ -743,7 +729,7 @@ template <typename T>
 void symmetrize(int64_t n, T* A, int64_t lda) {
     for (int64_t j = 0; j < n; ++j) {
         for (int64_t i = j + 1; i < n; ++i) {
-            T avg = (T)0.5 * (A[i + j * lda] + A[j + i * lda]);
+            T avg = std::midpoint(A[i + j * lda], A[j + i * lda]);
             A[i + j * lda] = avg;
             A[j + i * lda] = avg;
         }
