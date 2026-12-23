@@ -212,3 +212,53 @@ TEST_F(TestDiagSymLinOp, RejectsShortStrides) {
     EXPECT_THROW(op(Layout::ColMajor, 2, 1.0, B.data(), n - 1, 0.0, C.data(), n), std::exception);
     EXPECT_THROW(op(Layout::ColMajor, 2, 1.0, B.data(), n, 0.0, C.data(), n - 1), std::exception);
 }
+
+TEST(TestExplicitSymLinOp, SketchesReadOnlyTheStoredTriangle) {
+    using RNG = r123::Philox4x32;
+    constexpr int64_t n = 5, k = 2, lda = n + 1;
+    const double poison = std::numeric_limits<double>::quiet_NaN();
+    for (auto storage : {Layout::ColMajor, Layout::RowMajor}) {
+        for (auto uplo : {blas::Uplo::Upper, blas::Uplo::Lower}) {
+            std::vector<double> A(lda * n, poison);
+            for (int64_t j = 0; j < n; ++j)
+                for (int64_t i = 0; i < n; ++i)
+                    if (uplo == blas::Uplo::Upper ? i <= j : i >= j)
+                        A[storage == Layout::ColMajor ? i + j * lda : i * lda + j] = 1 + i + j;
+            linops::ExplicitSymLinOp<double> op(n, uplo, A.data(), lda, storage);
+            for (auto axis : {RandBLAS::Axis::Long, RandBLAS::Axis::Short}) {
+                RandBLAS::RNGState<RNG> state(123);
+                RandBLAS::DenseDist dist(n, k, RandBLAS::ScalarDist::Gaussian, axis);
+                RandBLAS::DenseSkOp<double, RNG> D(dist, state);
+                const auto layout = D.layout;
+                const int64_t ldc = dist.dim_major + 1;
+                auto index = [layout](int64_t i, int64_t j, int64_t ld) {
+                    return layout == Layout::ColMajor ? i + j * ld : i * ld + j;
+                };
+                auto check = [&](auto& sketch, auto entry) {
+                    std::vector<double> C(ldc * dist.dim_minor, 3.0);
+                    op(layout, k, 2.0, sketch, -0.5, C.data(), ldc);
+                    for (int64_t j = 0; j < k; ++j) {
+                        for (int64_t i = 0; i < n; ++i) {
+                            double expected = -1.5;
+                            for (int64_t p = 0; p < n; ++p)
+                                expected += 2 * (1 + i + p) * entry(p, j);
+                            EXPECT_NEAR(C[index(i, j, ldc)], expected, 1e-12);
+                        }
+                    }
+                    for (int64_t j = 0; j < dist.dim_minor; ++j)
+                        EXPECT_EQ(C[(j + 1) * ldc - 1], 3.0);
+                    EXPECT_THROW(op(layout, k + 1, 1.0, sketch, 0.0, C.data(), ldc), RandLAPACK::Error);
+                };
+                check(D, [&](int64_t i, int64_t j) { return D.buff[index(i, j, dist.dim_major)]; });
+                RandBLAS::SparseDist sparse(n, k, 1);
+                RandBLAS::SparseSkOp<double, RNG> S(sparse, state);
+                RandBLAS::fill_sparse(S);
+                auto coo = RandBLAS::coo_view_of_skop(S);
+                std::vector<double> dense(n * k, 0.0);
+                for (int64_t p = 0; p < coo.nnz; ++p)
+                    dense[coo.rows[p] + coo.cols[p] * n] += coo.vals[p];
+                check(S, [&](int64_t i, int64_t j) { return dense[i + j * n]; });
+            }
+        }
+    }
+}

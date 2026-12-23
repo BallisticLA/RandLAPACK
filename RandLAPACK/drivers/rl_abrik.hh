@@ -25,9 +25,8 @@ namespace RandLAPACK {
     /// This algorithm is a version of Algorithm A.1 from https://arxiv.org/pdf/2306.12418.pdf
     ///
     /// In nonadaptive mode, an economy SVD is performed once after BK terminates.
-    /// BK stops on its Frobenius-content criterion, when its relative numerical-rank
-    /// criterion retains no new columns and no refill can take their place, or when the
-    /// iteration budget or ambient dimension is reached. In adaptive mode, the driver
+    /// BK stops at the iteration budget, when a basis runs out of room, or when
+    /// no new columns can be added to a block. In adaptive mode, the driver
     /// assesses singular-vector residuals after each SVD and may resume BK with a larger
     /// iteration budget.
     ///
@@ -49,7 +48,6 @@ enum class ABRIKTermination {
     not_adaptive,    ///< Adaptive mode was off; a single pass was run.
     converged,       ///< Assessed error fell to or below tol over the full assessed rank.
     max_retries,     ///< Retry budget exhausted with the error still above tol.
-    norm_converged,  ///< BK exhausted the Frobenius content of the input.
     rank_deficient,  ///< BK could not grow the Krylov subspace any further.
     under_delivered, ///< Fewer triplets exist than were asked for; see below.
     saturated        ///< The basis reached the ambient dimension; no room to grow.
@@ -64,11 +62,10 @@ class ABRIK {
 
         bool verbose;
         bool timing;
-        T tol;
+        T tol;  ///< Tolerance for the adaptive triplet residual and for CQRRT if selected.
         int num_krylov_iters;
         int max_krylov_iters;
         std::vector<long> times;
-        T norm_R_end;
 
         int64_t singular_triplets_found;
 
@@ -112,10 +109,7 @@ class ABRIK {
         int64_t assessed_rank;
         ABRIKTermination termination_reason;
         /// Relative threshold for BK's rank criterion; forwarded to BK::tau. Zero means
-        /// derive a default. Mirrors CQRRPT's user-facing `eps`. Kept distinct from `tol`
-        /// on purpose: `tol` is the Frobenius-convergence threshold and is ALSO handed to
-        /// CQRRT as its eps (rl_bk.hh, CQRRT.emplace(false, tol)), so overloading it again
-        /// would make the rank decision move whenever convergence was retuned.
+        /// derive a default independently of the requested triplet accuracy.
         T tau;
         /// Forwarded to BK::refill_dead_columns: refill the rejected columns of a narrowed or
         /// dead block with random directions, probed by the next block. Any deficient probing
@@ -263,6 +257,13 @@ class ABRIK {
                 long get_factors_t_dur = 0;
                 long driver_alloc_t_dur = 0;
                 long total_t_dur = 0;
+                // BK restarts its timers on every call and resume, so sum them over the adaptive
+                // retries; layout of BK::times.
+                long bk_t[10] = {0};
+                auto accumulate_bk_times = [&]() {
+                    if (this->timing && bk_obj.times.size() == 10)
+                        for (int i = 0; i < 10; ++i) bk_t[i] += bk_obj.times[i];
+                };
 
                 if(this -> timing)
                     total_t_start = steady_clock::now();
@@ -317,6 +318,7 @@ class ABRIK {
                 bk_obj.max_krylov_iters = this->max_krylov_iters;
                 int status = bk_obj.call(A, k, X_ev, Y_od, R, S,
                                          end_rows, end_cols, final_iter_is_odd, state);
+                accumulate_bk_times();
 
                 // Read back BK outputs
                 read_back_from_bk();
@@ -400,27 +402,13 @@ class ABRIK {
 
                     if (!this->adaptive) break;
 
-                    // Assess the error over the leading assessed_rank triplets only.
-                    // Early on, before the budget has produced that many, assess over what
-                    // exists; end_cols reaches assessed_rank by the end of the first pass.
+                    // A narrowed block can leave fewer than assessed_rank triplets available.
                     int64_t k_assess = std::min(this->assessed_rank, end_cols);
                     T residual = linops::svd_residual<T>(A, U, V, Sigma, k_assess);
 
-                    // A small residual over FEWER triplets than were asked for is not
-                    // convergence. The two cases look identical here but are not: the
-                    // subspace may simply not have grown yet (benign, keep going), or it
-                    // may be unable to grow at all, in which case the request can never be
-                    // met and reporting success would be a silent under-delivery. A Krylov
-                    // space that merely closes early (the identity, I + P) is refilled and
-                    // keeps growing, so short of exhausting the Frobenius content, this now
-                    // arises only when a probe or a failed CQRRT factorization has switched
-                    // refilling off, the basis has run out of room, or refill_dead_columns is
-                    // false.
+                    // A shortfall can be temporary. Only a budget exit permits another attempt.
                     bool short_of_request = (k_assess < this->assessed_rank);
-                    bool cannot_grow =
-                        bk_obj.termination_reason == BKTermination::norm_converged ||
-                        bk_obj.termination_reason == BKTermination::rank_deficient ||
-                        bk_obj.termination_reason == BKTermination::saturated;
+                    bool cannot_grow = bk_obj.termination_reason != BKTermination::max_iters_reached;
 
                     if (residual <= this->tol && !short_of_request) {
                         this->termination_reason = ABRIKTermination::converged;
@@ -440,14 +428,6 @@ class ABRIK {
                         break;
                     }
 
-                    if (bk_obj.termination_reason == BKTermination::norm_converged) {
-                        this->termination_reason = ABRIKTermination::norm_converged;
-                        if (this->verbose)
-                            std::cerr << "ABRIK adaptive: BK exhausted the Frobenius content of the input. "
-                                      << "Cannot improve further. Residual = " << residual
-                                      << ", tol = " << this->tol << std::endl;
-                        break;
-                    }
                     if (bk_obj.termination_reason == BKTermination::rank_deficient) {
                         this->termination_reason = ABRIKTermination::rank_deficient;
                         if (this->verbose)
@@ -493,6 +473,7 @@ class ABRIK {
                         bk_obj.max_krylov_iters + 1);
                     status = bk_obj.resume(A, k, X_ev, Y_od, R, S,
                                            end_rows, end_cols, final_iter_is_odd, state);
+                    accumulate_bk_times();
 
                     read_back_from_bk();
 
@@ -526,8 +507,8 @@ class ABRIK {
                     total_t_dur  = duration_cast<microseconds>(total_t_stop - total_t_start).count();
 
                     // BK times: [0]=alloc, [1]=ungqr, [2]=reorth, [3]=qr, [4]=gemm_A,
-                    //           [5]=main_loop, [6]=sketching, [7]=r_cpy, [8]=s_cpy, [9]=norm
-                    auto& bt = bk_obj.times;
+                    //           [5]=main_loop, [6]=sketching, [7]=r_cpy, [8]=s_cpy, [9]=reserved
+                    const long* bt = bk_t;
                     long allocation_t_dur = bt[0] + driver_alloc_t_dur;
                     long ungqr_t_dur      = bt[1];
                     long reorth_t_dur     = bt[2];
@@ -537,14 +518,14 @@ class ABRIK {
                     long sketching_t_dur  = bt[6];
                     long r_cpy_t_dur      = bt[7];
                     long s_cpy_t_dur      = bt[8];
-                    long norm_t_dur       = bt[9];
 
                     long t_rest = total_t_dur - (allocation_t_dur + get_factors_t_dur + ungqr_t_dur + reorth_t_dur
-                                  + qr_t_dur + gemm_A_t_dur + sketching_t_dur + r_cpy_t_dur + s_cpy_t_dur + norm_t_dur);
+                                  + qr_t_dur + gemm_A_t_dur + sketching_t_dur + r_cpy_t_dur + s_cpy_t_dur);
 
+                    // Keep the former norm_t column for existing benchmark CSV readers.
                     this -> times = {allocation_t_dur, get_factors_t_dur, ungqr_t_dur, reorth_t_dur, qr_t_dur,
                                      gemm_A_t_dur, main_loop_t_dur, sketching_t_dur, r_cpy_t_dur, s_cpy_t_dur,
-                                     norm_t_dur, t_rest, total_t_dur};
+                                     0, t_rest, total_t_dur};
 
                     if (this -> verbose) {
                         printf("\n\n/------------ABRIK TIMING RESULTS BEGIN------------/\n");
@@ -559,7 +540,6 @@ class ABRIK {
                         printf("Sketching time:                  %25ld μs,\n", sketching_t_dur);
                         printf("R_ii cpy time:                   %25ld μs,\n", r_cpy_t_dur);
                         printf("S_ii cpy time:                   %25ld μs,\n", s_cpy_t_dur);
-                        printf("Norm R time:                     %25ld μs,\n", norm_t_dur);
 
                         printf("\nAllocation takes %22.2f%% of runtime.\n",                100 * ((T) allocation_t_dur  / (T) total_t_dur));
                         printf("Factors takes    %22.2f%% of runtime.\n",                  100 * ((T) get_factors_t_dur / (T) total_t_dur));
@@ -570,7 +550,6 @@ class ABRIK {
                         printf("Sketching takes  %22.2f%% of runtime.\n",                  100 * ((T) sketching_t_dur   / (T) total_t_dur));
                         printf("R_ii cpy takes   %22.2f%% of runtime.\n",                  100 * ((T) r_cpy_t_dur       / (T) total_t_dur));
                         printf("S_ii cpy takes   %22.2f%% of runtime.\n",                  100 * ((T) s_cpy_t_dur       / (T) total_t_dur));
-                        printf("Norm R takes     %22.2f%% of runtime.\n",                  100 * ((T) norm_t_dur        / (T) total_t_dur));
                         printf("Rest takes       %22.2f%% of runtime.\n",                  100 * ((T) t_rest            / (T) total_t_dur));
 
                         printf("\nMain loop takes  %22.2f%% of runtime.\n",                  100 * ((T) main_loop_t_dur   / (T) total_t_dur));
@@ -761,7 +740,6 @@ class ABRIK {
         // The BK outputs read back after every call and resume.
         void read_back_from_bk() {
             this->num_krylov_iters      = bk_obj.num_krylov_iters;
-            this->norm_R_end            = bk_obj.norm_R_end;
             this->refills_exhausted     = bk_obj.refills_exhausted;
             this->refilled_blocks       = bk_obj.refilled_blocks;
             this->bk_termination_reason = bk_obj.termination_reason;
