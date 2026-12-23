@@ -22,6 +22,18 @@ template <typename T> using DenseComposite =
     template class RandLAPACK::RF<T, RNG>; \
     template class RandLAPACK::QB<T, RNG>; \
     template class RandLAPACK::RSVD<T, RNG>; \
+    template RandLAPACK::Status RandLAPACK::RS<T, RNG>::call<RandLAPACK::linops::DenseLinOp<T>>( \
+        RandLAPACK::linops::DenseLinOp<T>&, int64_t, T*, RandBLAS::RNGState<RNG>&); \
+    template RandLAPACK::Status RandLAPACK::RF<T, RNG>::call<RandLAPACK::linops::DenseLinOp<T>>( \
+        RandLAPACK::linops::DenseLinOp<T>&, int64_t, T*, RandBLAS::RNGState<RNG>&); \
+    template RandLAPACK::Status RandLAPACK::QB<T, RNG>::call<RandLAPACK::linops::DenseLinOp<T>>( \
+        RandLAPACK::linops::DenseLinOp<T>&, T, int64_t, RandBLAS::RNGState<RNG>&); \
+    template RandLAPACK::Status RandLAPACK::RSVD<T, RNG>::call<RandLAPACK::linops::SparseLinOp<CSR<T>>>( \
+        RandLAPACK::linops::SparseLinOp<CSR<T>>&, T, int64_t, RandBLAS::RNGState<RNG>&); \
+    template RandLAPACK::WorkspaceSize RandLAPACK::RSVD<T, RNG>::workspace_size<RandLAPACK::linops::DenseLinOp<T>>( \
+        const RandLAPACK::linops::DenseLinOp<T>&, int64_t) const; \
+    template void RandLAPACK::RSVD<T, RNG>::reserve<RandLAPACK::linops::DenseLinOp<T>>( \
+        const RandLAPACK::linops::DenseLinOp<T>&, int64_t); \
     template class RandLAPACK::SYPS<T, RNG>; \
     template class RandLAPACK::SYRF<RandLAPACK::SYPS<T, RNG>, RandLAPACK::HQRQ<T>>; \
     template class RandLAPACK::BK<T, RNG>; \

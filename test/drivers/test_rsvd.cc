@@ -69,33 +69,28 @@ class TestRSVD : public ::testing::Test
         }
     };
 
+    // PLU-stabilized row sketch, CholQR orthonormalization in the range finder and in QB.
     template <typename T, typename RNG>
-    struct algorithm_objects {
-        RandLAPACK::PLUL<T> Stab;
-        RandLAPACK::RS<T, RNG> RS;
-        RandLAPACK::CholQRQ<T> Orth_RF;
-        RandLAPACK::RF<T, RNG> RF;
-        RandLAPACK::CholQRQ<T> Orth_QB;
-        RandLAPACK::QB<T, RNG> QB;
-        RandLAPACK::RSVD<T, RNG> RSVD;
-
-        algorithm_objects(
-            bool verbose, 
-            bool cond_check, 
-            bool orth_check, 
-            int64_t p, 
-            int64_t passes_per_iteration, 
-            int64_t block_sz
-        ) :
-            Stab(cond_check, verbose),
-            RS(Stab, p, passes_per_iteration, verbose, cond_check),
-            Orth_RF(cond_check, verbose),
-            RF(RS, Orth_RF, verbose, cond_check),
-            Orth_QB(cond_check, verbose),
-            QB(RF, Orth_QB, verbose, orth_check),
-            RSVD(QB, block_sz)
-            {}
-    };
+    static typename RandLAPACK::RSVD<T, RNG>::Options rsvd_options(
+        bool verbose, bool cond_check, bool orth_check, int64_t p, int64_t passes_per_iteration,
+        int64_t block_sz, T tol) {
+        typename RandLAPACK::RSVD<T, RNG>::Options o;
+        o.qb.rf.rs.passes = p;
+        o.qb.rf.rs.passes_per_stab = passes_per_iteration;
+        o.qb.rf.rs.stab = RandLAPACK::StabMethod::plu;
+        o.qb.rf.rs.cond_check = cond_check;
+        o.qb.rf.rs.verbose = verbose;
+        o.qb.rf.orth = RandLAPACK::OrthMethod::cholqr;
+        o.qb.rf.cond_check = cond_check;
+        o.qb.rf.verbose = verbose;
+        o.qb.orth = RandLAPACK::OrthMethod::cholqr;
+        o.qb.cond_check = cond_check;
+        o.qb.orth_check = orth_check;
+        o.qb.verbose = verbose;
+        o.qb.block_size = block_sz;
+        o.qb.tol = tol;
+        return o;
+    }
 
     template <typename T>
     static void computational_helper(RSVDTestData<T> &all_data) {
@@ -113,9 +108,8 @@ class TestRSVD : public ::testing::Test
     /// Computes the decomposition factors, then checks A-U\Sigma\transpose{V}.
     template <typename T, typename RNG>
     static void test_RSVD1_general(
-        T tol, 
         RSVDTestData<T> &all_data,
-        algorithm_objects<T, RNG> &all_algs,
+        RandLAPACK::RSVD<T, RNG> &RSVD,
         RandBLAS::RNGState<RNG> &state) {
 
         auto m = all_data.row;
@@ -126,9 +120,6 @@ class TestRSVD : public ::testing::Test
         T* A_approx_determ_duf_dat = all_data.A_approx_determ_duf.data();
         T* A_k_dat = all_data.A_k.data();
 
-        T* U1_dat  = nullptr;
-        T* s1_dat  = nullptr;
-        T* V1_dat = nullptr;
         T* S1_dat  = all_data.S1.data();
 
         T* U_dat = all_data.U.data();
@@ -136,8 +127,12 @@ class TestRSVD : public ::testing::Test
         T* S_dat = all_data.S.data();
         T* VT_dat = all_data.VT.data();
 
-        // Regular QB2 call
-        all_algs.RSVD.call(m, n, all_data.A.data(), k, tol, U1_dat, s1_dat, V1_dat, state);
+        ASSERT_EQ(RSVD.call(m, n, all_data.A.data(), m, k, state), RandLAPACK::Status::Success);
+        k = RSVD.info().rank;
+        const T* U1_dat = RSVD.U().data;
+        T* s1_dat = all_data.s1.data();
+        std::copy(RSVD.S().data, RSVD.S().data + k, s1_dat);
+        const T* V1_dat = RSVD.V().data;
 
         // Construnct A_approx_determ = U1 * S1 * V1^T
         // Turn vector into diagonal matrix
@@ -162,10 +157,6 @@ class TestRSVD : public ::testing::Test
         T norm_test_4 = lapack::lange(Norm::Fro, m, n, A_approx_determ_dat, m);
         std::cout << "FRO NORM OF A_k - QB:  " << std::scientific << norm_test_4 << "\n";
         //ASSERT_NEAR(norm_test_4, 0, std::pow(std::numeric_limits<T>::epsilon(), 0.625));
-
-        free(U1_dat);
-        free(s1_dat);
-        free(V1_dat);
     }
 };
 
@@ -186,7 +177,7 @@ TEST_F(TestRSVD, SimpleTest)
     bool orth_check = true;
 
     auto all_data = new RSVDTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz);
+    RandLAPACK::RSVD<double, RNG> RSVD(rsvd_options<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz, tol));
 
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2;
@@ -194,10 +185,9 @@ TEST_F(TestRSVD, SimpleTest)
     RandLAPACK::gen::mat_gen(m_info, (*all_data).A.data(), state);
 
     computational_helper(*all_data);
-    test_RSVD1_general(tol, *all_data, *all_algs, state);
+    test_RSVD1_general(*all_data, RSVD, state);
 
     delete all_data;
-    delete all_algs;
 }
 
 // ========== LinOp-based RSVD tests ==========
@@ -230,10 +220,10 @@ TEST_F(TestRSVD, LinOpDense) {
 
     // Run 1: Raw-pointer RSVD
     auto state1 = RandBLAS::RNGState();
-    auto all_algs1 = new algorithm_objects<double, RNG>(false, false, false, p, passes_per_iteration, block_sz);
-    int64_t k1 = k;
-    double* U1 = nullptr; double* S1 = nullptr; double* V1 = nullptr;
-    all_algs1->RSVD.call(m, n, A_copy, k1, tol, U1, S1, V1, state1);
+    RandLAPACK::RSVD<double, RNG> rsvd1(rsvd_options<double, RNG>(false, false, false, p, passes_per_iteration, block_sz, tol));
+    ASSERT_EQ(rsvd1.call(m, n, A_copy, m, k, state1), RandLAPACK::Status::Success);
+    int64_t k1 = rsvd1.info().rank;
+    const double* U1 = rsvd1.U().data; const double* S1 = rsvd1.S().data; const double* V1 = rsvd1.V().data;
 
     // Compute ||A - U1*S1*V1^T||_F
     EXPECT_TRUE(std::equal(A_copy, A_copy + m*n, A_saved));
@@ -253,12 +243,11 @@ TEST_F(TestRSVD, LinOpDense) {
 
     // Run 2: LinOp RSVD
     auto state2 = RandBLAS::RNGState();
-    auto all_algs2 = new algorithm_objects<double, RNG>(false, false, false, p, passes_per_iteration, block_sz);
-    int64_t k2 = k;
-    double* U2 = nullptr; double* S2 = nullptr; double* V2 = nullptr;
-
+    RandLAPACK::RSVD<double, RNG> rsvd2(rsvd_options<double, RNG>(false, false, false, p, passes_per_iteration, block_sz, tol));
     RandLAPACK::linops::DenseLinOp<double> A_linop(m, n, A, m, Layout::ColMajor);
-    all_algs2->RSVD.call(A_linop, norm_A, k2, tol, U2, S2, V2, state2);
+    ASSERT_EQ(rsvd2.call(A_linop, norm_A, k, state2), RandLAPACK::Status::Success);
+    int64_t k2 = rsvd2.info().rank;
+    const double* U2 = rsvd2.U().data; const double* S2 = rsvd2.S().data; const double* V2 = rsvd2.V().data;
 
     // Compute ||A - U2*S2*V2^T||_F
     double* A_check = new double[m * n];
@@ -287,7 +276,4 @@ TEST_F(TestRSVD, LinOpDense) {
     // is destructively modified in place by the axpy preservation check just above.
     delete[] A; delete[] A_saved; delete[] A_copy; delete[] A_check;
     delete[] U1_S; delete[] U2_S;
-    free(U1); free(S1); free(V1);
-    free(U2); free(S2); free(V2);
-    delete all_algs1; delete all_algs2;
 }

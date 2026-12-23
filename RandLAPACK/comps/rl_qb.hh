@@ -5,428 +5,437 @@
 #include "rl_blaspp.hh"
 #include "rl_lapackpp.hh"
 #include "rl_util.hh"
+#include "rl_concepts.hh"
+#include "rl_dense_linop.hh"
 #include "rl_downdatable_linop.hh"
+#include "rl_exceptions.hh"
 #include "rl_memory.hh"
+#include "rl_status.hh"
 
 #include <RandBLAS.hh>
-#include <math.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
-#include <vector>
+#include <type_traits>
+#include <utility>
 
 namespace RandLAPACK {
 
-template <typename T, typename RNG>
-class QBalg {
-    public:
+template <typename T, typename RNG> class RSVD;
 
-        virtual ~QBalg() {}
-
-        virtual int call(
-            int64_t m,
-            int64_t n,
-            T* A,
-            int64_t &k,
-            int64_t b_sz,
-            T tol,
-            T* &Q,
-            T* &BT,
-            RandBLAS::RNGState<RNG> &state
-        ) = 0;
+/// How QB removes the accepted blocks from A before sketching the next one.
+enum class Deflation {
+    automatic,      ///< explicit_copy from the dense entry point, implicit from the operator one
+    explicit_copy,  ///< copy A once (m*n extra memory) and subtract each Q_i B_i (2mnb flops per block);
+                    ///< needs dense storage
+    implicit        ///< apply A - Q B through the operator (about 2(m+n)rb extra flops per application at
+                    ///< accepted rank r); cheaper than explicit_copy while r < mn/((p+2)(m+n))
 };
 
-template <typename T, typename RNG>
-class QB : public QBalg<T, RNG> {
-    public:
+/// Why QB's last call stopped. The first three come with Status::Success and a usable factorization of
+/// the accepted rank; the others name the stage that failed.
+enum class QBStop {
+    none,                 ///< no call has completed
+    tol_reached,          ///< the error estimate fell below tol
+    error_grew,           ///< the error estimate grew (round-off); the block that raised it is dropped
+    rank_limit,           ///< k columns were accepted without reaching tol
+    range_finder,         ///< the range finder failed
+    block_orthogonality,  ///< a new block was not orthonormal (orth_check)
+    reorthogonalization,  ///< reorthonormalizing a block against the basis failed
+    basis_orthogonality,  ///< the accumulated basis was not orthonormal (orth_check)
+    non_finite            ///< the input or a result held NaN or Inf
+};
 
-        // Constructor
-        QB(
-            // Requires a RangeFinder scheme object.
-            RandLAPACK::RangeFinder<T, RNG> &rf_obj,
-            // Requires a stabilization algorithm object.
-            RandLAPACK::Stabilization<T> &orth_obj,
-            bool verb,
-            bool orth
-        ) : rf(rf_obj), orth(orth_obj) {
-            verbose = verb;
-            orth_check = orth;
+/// Blocked randomized QB factorization: A ~ Q B with Q m-by-r orthonormal and B r-by-n, built b columns at a
+/// time until ||A - Q B||_F <= tol ||A||_F (estimated) or r reaches k ("the RandLAPACK book",
+/// Algorithm 11). This is a variant of [YGL:2018, Algorithm 2] that allows subspace iteration within each
+/// block, through the RF range finder.
+///
+/// One implementation serves dense matrices and linear operators; options.deflation chooses how accepted
+/// blocks are removed from A. The factors are owned by this object and read through Q() and BT(); they grow
+/// with the rank reached, so a k that is only a bound does not cost k columns of storage.
+template <typename T, typename RNG = RandBLAS::DefaultRNG>
+class QB {
+    public:
+        struct Options {
+            typename RF<T, RNG>::Options rf;     ///< the range finder (its check_finite is not used here)
+            int64_t block_size = 32;             ///< columns added per block; the last may be narrower
+            T tol = 0;                           ///< target ||A - Q B||_F / ||A||_F; raised to 100 eps at least
+            OrthMethod orth = OrthMethod::hqr;   ///< reorthonormalizes each new block against the basis
+            Deflation deflation = Deflation::automatic;
+            bool orth_check = false;             ///< check that each new block and the basis are orthonormal
+            bool cond_check = false;             ///< fail a CholQR reorthonormalization whose factor has
+                                                 ///< condition number above 1/sqrt(eps)
+            bool check_finite = true;            ///< scan a dense A passed to call for NaN and Inf
+            bool verbose = false;                ///< print the diagnostics orth_check and cond_check compute
+        };
+
+        struct Info {
+            QBStop stop_reason = QBStop::none;
+            int64_t rank = 0;  ///< columns of Q and B accepted by the last call
+        };
+
+        QB() = default;
+        explicit QB(const Options& opts) : opts_(opts) {}
+
+        /// A moved-from QB keeps its options and holds no factors or workspace.
+        QB(QB&& other) noexcept
+            : opts_(other.opts_), info_(std::exchange(other.info_, Info{})), m_(std::exchange(other.m_, 0)),
+              n_(std::exchange(other.n_, 0)), rf_(std::move(other.rf_)), A_copy_(std::move(other.A_copy_)),
+              QtQi_(std::move(other.QtQi_)), orth_work_(std::move(other.orth_work_)), Q_(std::move(other.Q_)),
+              BT_(std::move(other.BT_)) {}
+
+        QB& operator=(QB&& other) noexcept {
+            if (this != &other) {
+                opts_ = other.opts_;
+                info_ = std::exchange(other.info_, Info{});
+                m_ = std::exchange(other.m_, 0);
+                n_ = std::exchange(other.n_, 0);
+                rf_ = std::move(other.rf_);
+                A_copy_ = std::move(other.A_copy_);
+                QtQi_ = std::move(other.QtQi_);
+                orth_work_ = std::move(other.orth_work_);
+                Q_ = std::move(other.Q_);
+                BT_ = std::move(other.BT_);
+            }
+            return *this;
         }
 
-        /// Iteratively build an approximate QB factorization of A,
-        /// which terminates once either of the following conditions
-        /// is satisfied
-        ///   (1)  || A - Q B ||_F <= tol * || A ||_F
-        /// or
-        ///   (2) Q has k columns.
-        /// Each iteration involves sketching A from the right by a sketching
-        /// matrix with "block_sz" columns.
-        ///
-        /// The number of columns in Q increase by "block_sz" at each iteration, unless
-        /// that would bring #cols(Q) > k. In that case, the final iteration only
-        /// adds enough columns to Q so that #cols(Q) == k.
-        /// The implementation relies on RowSketcher and RangeFinder,
-        ///
-        /// This algorithm is shown in "the RandLAPACK book" book as Algorithm 11.
-        ///
-        /// This implements a variant of Algorithm 2 from YGL:2018. There are two
-        /// main differences.
-        ///     (1) We allow subspace iteration when building a new block
-        ///         of the QB factorization.
-        ///     (2) We have to explicitly update A.
-        ///
-        /// Templated for `float` and `double` types.
-        ///
-        /// @param[in] m
-        ///     The number of rows in the matrix A.
-        ///
-        /// @param[in] n
-        ///     The number of columns in the matrix A.
-        ///
-        /// @param[in] A
-        ///     The m-by-n matrix A, stored in a column-major format.
-        ///
-        /// @param[in] k
-        ///     Expected rank of the matrix A. If unknown, set k=min(m,n).
-        ///
-        /// @param[in] b_sz
-        ///     The block size in this blocked QB algorithm. Add this many columns
-        ///     to Q at each iteration (except possibly the final iteration).
-        ///
-        /// @param[in] tol
-        ///     Terminate if ||A - Q B||_F <= tol * || A ||_F.
-        ///
-        /// @param[in] Q
-        ///     Buffer for the Q-factor.
-        ///     We expect Q to be nullptr.
-        ///
-        /// @param[in] BT
-        ///     Buffer for the B-factor.
-        ///     We expect BT to be nullptr.
-        ///
-        /// @param[out] Q
-        ///     Has the same number of rows of A, and orthonormal columns.
-        ///
-        /// @param[out] BT
-        ///     Number of rows in B is equal to number of columns in A (B is returned in a transposed format).
-        ///
-        /// @return = 0: successful exit
-        ///
+        Options& options() noexcept { return opts_; }
+        const Options& options() const noexcept { return opts_; }
+        const Info& info() const noexcept { return info_; }
 
-        int call(
-            int64_t m,
-            int64_t n,
-            T* A,
-            int64_t &k,
-            int64_t b_sz,
-            T tol,
-            T* &Q,
-            T* &BT,
-            RandBLAS::RNGState<RNG> &state
-        ) override;
+        /// Q, m-by-info().rank with orthonormal columns.
+        MatrixView<T> Q() const noexcept { return {Q_.data(), m_, m_, info_.rank}; }
+        /// B transposed, n-by-info().rank.
+        MatrixView<T> BT() const noexcept { return {BT_.data(), n_, n_, info_.rank}; }
 
-        /// LinOp-based QB: builds a QB factorization of an abstract linear operator.
-        /// The operator is wrapped in a DowndatableLinOp that handles deflation implicitly.
-        /// Q and B^T grow with the rank reached (capacity doubling, capped at k), so a large k
-        /// that is only an upper bound does not cost k columns of storage.
-        /// norm_A must be the positive Frobenius norm, supplied by the caller.
-        /// Requires an RF range finder using RS, with valid pass counts. Custom
-        /// dense-only algorithms are rejected with Error; dense calls are unchanged.
-        /// The operator must support column-major applications.
+        /// Columns of Q and B^T allocated at the last call's dimensions.
+        int64_t result_capacity() const noexcept {
+            return (m_ == 0 || n_ == 0) ? 0 : std::min(Q_.capacity() / m_, BT_.capacity() / n_);
+        }
+
+        /// Factors the m-by-n column-major matrix A (leading dimension lda), with rank bound
+        /// 1 <= k <= min(m, n). ||A||_F is computed here. A is not modified. Advances state.
+        ///
+        /// Returns Success when the error estimate fell below tol, grew, or k columns were accepted
+        /// (info().stop_reason says which); a zero A gives rank 0. Returns NonFiniteInput when check_finite
+        /// finds NaN or Inf in A. Otherwise returns the failing stage's status, with info().stop_reason naming
+        /// the stage: the range finder's or the reorthonormalization's status, OrthogonalizationFailure from
+        /// orth_check, or NonFiniteResult. The factors of the info().rank accepted columns remain readable
+        /// after any return. Throws Error for invalid arguments or options.
+        Status call(int64_t m, int64_t n, const T* A, int64_t lda, int64_t k, RandBLAS::RNGState<RNG>& state) {
+            validate(opts_);
+            check_dims(m, n, k);
+            check_dense(m, A, lda);
+            return run_dense(opts_, m, n, A, lda, k, state);
+        }
+
+        /// As the dense call, for a linear operator applied in column-major layout, with norm_A = ||A||_F
+        /// (positive and finite) supplied by the caller. Deflation::explicit_copy requires a column-major
+        /// DenseLinOp. A is not modified.
         template <linops::LinearOperator LinOp>
-        int call(
-            LinOp& A_op,
-            int64_t &k,
-            int64_t b_sz,
-            T tol,
-            T norm_A,
-            T* &Q,
-            T* &BT,
-            RandBLAS::RNGState<RNG> &state
-        );
+        Status call(LinOp& A, T norm_A, int64_t k, RandBLAS::RNGState<RNG>& state) {
+            validate(opts_);
+            check_dims(A.n_rows, A.n_cols, k);
+            const Deflation defl = resolve(opts_.deflation, A);
+            check_norm(norm_A);
+            return run(opts_, A, norm_A, k, defl, state);
+        }
 
-    public:
-        RandLAPACK::RangeFinder<T, RNG> &rf;
-        RandLAPACK::Stabilization<T> &orth;
-        bool verbose;
-        bool orth_check;
-        /// Diagnostic: columns allocated for Q and B^T by the last LinOp-based call.
-        int64_t result_capacity = 0;
+        /// Workspace for a dense call with these dimensions and the current options; result_bound_bytes
+        /// bounds Q and B at rank k.
+        WorkspaceSize workspace_size(int64_t m, int64_t n, int64_t k) const {
+            validate(opts_);
+            return total_bytes(opts_, m, n, k, resolve_dense(opts_.deflation));
+        }
+
+        /// Workspace for an operator call on A with rank bound k and the current options.
+        template <linops::LinearOperator LinOp>
+        WorkspaceSize workspace_size(const LinOp& A, int64_t k) const {
+            validate(opts_);
+            return total_bytes(opts_, A.n_rows, A.n_cols, k, resolve(opts_.deflation, A));
+        }
+
+        /// Allocates the workspace and the factors for dense calls up to these dimensions and rank k.
+        void reserve(int64_t m, int64_t n, int64_t k) {
+            validate(opts_);
+            reserve(opts_, m, n, k, resolve_dense(opts_.deflation));
+        }
+
+        /// Allocates the workspace and the factors for operator calls on A up to rank k.
+        template <linops::LinearOperator LinOp>
+        void reserve(const LinOp& A, int64_t k) {
+            validate(opts_);
+            reserve(opts_, A.n_rows, A.n_cols, k, resolve(opts_.deflation, A));
+        }
+
+        void release_workspace() noexcept {
+            A_copy_.release();
+            QtQi_.release();
+            orth_work_.release();
+            rf_.release_workspace();
+        }
+
+        /// Frees Q and B; their views become empty.
+        void release_results() noexcept {
+            Q_.release();
+            BT_.release();
+            info_.rank = 0;
+        }
+
+        /// Bytes this object holds, workspace and factors, its range finder's included.
+        std::size_t workspace_bytes() const noexcept {
+            return sizeof(T) * static_cast<std::size_t>(A_copy_.capacity() + QtQi_.capacity()
+                                                        + orth_work_.capacity() + Q_.capacity() + BT_.capacity())
+                 + rf_.workspace_bytes();
+        }
+
+    private:
+        template <typename, typename> friend class RSVD;
+
+        struct Sizes {
+            int64_t a_copy = 0;  ///< the deflated copy of A (explicit_copy)
+            int64_t qtqi = 0;    ///< Q^T Q_i for a block ending at column cols, leading dimension cols
+            int64_t orth = 0;    ///< reorthonormalization scratch for a block of b columns
+            int64_t q = 0;       ///< Q with cols columns
+            int64_t bt = 0;      ///< B^T with cols columns
+        };
+
+        static void validate(const Options& o) {
+            RF<T, RNG>::validate(o.rf);
+            randlapack_require(o.block_size > 0) << "block_size=" << o.block_size << " must be > 0";
+            randlapack_require(std::isfinite(o.tol) && o.tol >= T(0)) << "tol=" << o.tol << " must be finite and >= 0";
+            orth::validate(o.orth);
+            randlapack_require(o.deflation == Deflation::automatic || o.deflation == Deflation::explicit_copy
+                               || o.deflation == Deflation::implicit)
+                << "invalid Deflation value " << static_cast<int>(o.deflation);
+        }
+
+        static void check_dims(int64_t m, int64_t n, int64_t k) {
+            randlapack_require(k >= 1 && k <= std::min(m, n))
+                << "rank bound k=" << k << " must lie in [1, min(m=" << m << ", n=" << n << ")]";
+        }
+
+        static void check_dense(int64_t m, const T* A, int64_t lda) {
+            randlapack_require(A != nullptr) << "A is null";
+            randlapack_require(lda >= std::max<int64_t>(1, m)) << "lda=" << lda << " < max(1, m=" << m << ")";
+        }
+
+        static void check_norm(T norm_A) {
+            randlapack_require(std::isfinite(norm_A) && norm_A > T(0))
+                << "norm_A=" << norm_A << " must be the positive, finite Frobenius norm of A";
+        }
+
+        static Deflation resolve_dense(Deflation d) {
+            return d == Deflation::automatic ? Deflation::explicit_copy : d;
+        }
+
+        template <typename LinOp>
+        static Deflation resolve(Deflation d, const LinOp& A) {
+            if (d == Deflation::automatic)
+                return Deflation::implicit;
+            if (d == Deflation::explicit_copy) {
+                if constexpr (std::is_same_v<LinOp, linops::DenseLinOp<T>>)
+                    randlapack_require(A.buff_layout == Layout::ColMajor)
+                        << "explicit_copy deflation needs a column-major DenseLinOp";
+                else
+                    throw Error("explicit_copy deflation needs a DenseLinOp; use implicit for other operators");
+            }
+            return d;
+        }
+
+        static int64_t block_width(const Options& o, int64_t k) { return std::min(o.block_size, k); }
+
+        // Every buffer's size, for factors of cols columns built in blocks of b. The call takes each block's
+        // sizes from here; at cols = k and b = block_width they bound the whole call, for workspace_size and
+        // reserve.
+        static Sizes sizes(int64_t m, int64_t n, int64_t cols, int64_t b, const Options& o, Deflation defl) {
+            Sizes s;
+            if (defl == Deflation::explicit_copy)
+                s.a_copy = util::checked_mul(m, n);
+            if (cols > b)
+                s.qtqi = util::checked_mul(cols, b);
+            s.orth = orth::scratch_size(o.orth, b);
+            s.q = util::checked_mul(m, cols);
+            s.bt = util::checked_mul(n, cols);
+            return s;
+        }
+
+        static WorkspaceSize total_bytes(const Options& o, int64_t m, int64_t n, int64_t k, Deflation defl) {
+            check_dims(m, n, k);
+            const Sizes s = sizes(m, n, k, block_width(o, k), o, defl);
+            WorkspaceSize w = RF<T, RNG>::total_bytes(o.rf, m, n, block_width(o, k));
+            w.host_bytes += sizeof(T) * static_cast<std::size_t>(s.a_copy + s.qtqi + s.orth);
+            w.result_bound_bytes = sizeof(T) * static_cast<std::size_t>(s.q + s.bt);
+            return w;
+        }
+
+        void reserve(const Options& o, int64_t m, int64_t n, int64_t k, Deflation defl) {
+            check_dims(m, n, k);
+            const Sizes s = sizes(m, n, k, block_width(o, k), o, defl);
+            A_copy_.ensure(s.a_copy);
+            QtQi_.ensure(s.qtqi);
+            orth_work_.ensure(s.orth);
+            rf_.reserve(o.rf, m, n, block_width(o, k));
+            // Keep factors a call might still read, so a view taken before reserve stays valid until the
+            // next call.
+            Q_.grow(std::max(s.q, Q_.capacity()), Q_.capacity());
+            BT_.grow(std::max(s.bt, BT_.capacity()), BT_.capacity());
+        }
+
+        // Dense entry, shared with RSVD: scan, compute the norm, wrap A and run. Arguments are checked.
+        Status run_dense(const Options& o, int64_t m, int64_t n, const T* A, int64_t lda, int64_t k,
+                         RandBLAS::RNGState<RNG>& state) {
+            linops::DenseLinOp<T> A_op(m, n, A, lda, Layout::ColMajor);
+            start(m, n);
+            if (o.check_finite && !util::all_finite(m, n, A, lda))
+                return stop(QBStop::non_finite, Status::NonFiniteInput);
+            const T norm_A = lapack::lange(Norm::Fro, m, n, A, lda);
+            if (!std::isfinite(norm_A))
+                return stop(QBStop::non_finite, Status::NonFiniteResult);
+            if (norm_A == T(0))
+                return stop(QBStop::tol_reached, Status::Success);
+            return run(o, A_op, norm_A, k, resolve_dense(o.deflation), state);
+        }
+
+        void start(int64_t m, int64_t n) {
+            m_ = m;
+            n_ = n;
+            info_ = Info{};
+        }
+
+        Status stop(QBStop reason, Status status) {
+            info_.stop_reason = reason;
+            return status;
+        }
+
+        // The algorithm, shared by both entry points and by RSVD. defl is resolved (explicit_copy only with
+        // a column-major DenseLinOp); A is applied in column-major layout.
+        template <linops::LinearOperator LinOp>
+        Status run(const Options& o, LinOp& A, T norm_A, int64_t k, Deflation defl, RandBLAS::RNGState<RNG>& state) {
+            const int64_t m = A.n_rows;
+            const int64_t n = A.n_cols;
+            start(m, n);
+            const Sizes s = sizes(m, n, k, block_width(o, k), o, defl);
+            orth_work_.ensure(s.orth);
+            if (defl == Deflation::explicit_copy) {
+                if constexpr (std::is_same_v<LinOp, linops::DenseLinOp<T>>) {
+                    T* A_cpy = A_copy_.ensure(s.a_copy);
+                    lapack::lacpy(MatrixType::General, m, n, A.A_buff, A.lda, A_cpy, m);
+                    linops::DenseLinOp<T> A_work(m, n, A_cpy, m, Layout::ColMajor);
+                    // A_cpy -= Q_i B_i, for the block accepted before the one about to start.
+                    auto deflate = [&](int64_t curr, int64_t b_prev) {
+                        if (curr == 0) return;
+                        blas::gemm(Layout::ColMajor, Op::NoTrans, Op::Trans, m, n, b_prev, (T) -1.0,
+                                   Q_.data() + m * (curr - b_prev), m, BT_.data() + n * (curr - b_prev), n,
+                                   (T) 1.0, A_cpy, m);
+                    };
+                    return blocks(o, defl, A_work, norm_A, k, deflate, state);
+                }
+            }
+            // A - Q B through views of the accepted factors, refreshed wherever the storage now lives.
+            linops::DowndatableLinOp<T, LinOp> A_work(A, k);
+            auto deflate = [&](int64_t curr, int64_t) { A_work.set_factors(Q_.data(), BT_.data(), curr); };
+            return blocks(o, defl, A_work, norm_A, k, deflate, state);
+        }
+
+        // The blocked loop. deflate(curr_sz, b_prev) removes the accepted blocks from A_work before each block.
+        template <typename WorkOp, typename Deflate>
+        Status blocks(const Options& o, Deflation defl, WorkOp& A_work, T norm_A, int64_t k, Deflate&& deflate,
+                      RandBLAS::RNGState<RNG>& state) {
+            const int64_t m = A_work.n_rows;
+            const int64_t n = A_work.n_cols;
+            const T tol = std::max(o.tol, 100 * std::numeric_limits<T>::epsilon());
+            int64_t b_sz = block_width(o, k);
+            int64_t b_prev = 0;
+            int64_t curr_sz = 0;
+            T norm_B = 0.0;
+            T prev_err = 0.0;
+            T approx_err = 0.0;
+            T* orth_work = orth_work_.data();
+            int64_t& rank = info_.rank;
+
+            while (curr_sz < k) {
+                b_sz = std::min(b_sz, k - curr_sz);
+                const int64_t next_sz = curr_sz + b_sz;
+
+                // Q and B^T grow geometrically, capped at k columns.
+                const Sizes need = sizes(m, n, next_sz, b_sz, o, defl);
+                if (need.q > Q_.capacity() || need.bt > BT_.capacity()) {
+                    const int64_t cols = std::min(k, std::max(next_sz, 2 * result_capacity()));
+                    const Sizes grown = sizes(m, n, cols, b_sz, o, defl);
+                    Q_.grow(grown.q, m * curr_sz);
+                    BT_.grow(grown.bt, n * curr_sz);
+                }
+                deflate(curr_sz, b_prev);
+                T* Q = Q_.data();
+                T* Q_i = Q + m * curr_sz;
+                T* BT_i = BT_.data() + n * curr_sz;
+
+                if (Status st = rf_.run(o.rf, A_work, b_sz, Q_i, state); st != Status::Success)
+                    return stop(QBStop::range_finder, st);
+
+                if (o.orth_check && (RL_TEST_FAULT("qb.block_orthogonality") || util::orthogonality_check(m, b_sz, Q_i, o.verbose)))
+                    return stop(QBStop::block_orthogonality, Status::OrthogonalizationFailure);
+
+                if (curr_sz != 0) {
+                    // Q_i = orth(Q_i - Q (Q' Q_i))
+                    T* QtQi = QtQi_.ensure(need.qtqi);
+                    blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, curr_sz, b_sz, m, (T) 1.0, Q, m, Q_i, m, (T) 0.0, QtQi, next_sz);
+                    blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, m, b_sz, curr_sz, (T) -1.0, Q, m, QtQi, next_sz, (T) 1.0, Q_i, m);
+                    Status st = RL_TEST_FAULT("qb.reorthogonalization") ? Status::CholeskyFailure
+                        : orth::orthonormalize(o.orth, m, b_sz, Q_i, m, orth_work, o.cond_check, o.verbose);
+                    if (st != Status::Success)
+                        return stop(QBStop::reorthogonalization, st);
+                }
+
+                // B_i' = A_work' * Q_i
+                A_work(Layout::ColMajor, Op::Trans, Op::NoTrans, n, b_sz, m, (T) 1.0, Q_i, m, (T) 0.0, BT_i, n);
+
+                const T norm_B_i = lapack::lange(Norm::Fro, n, b_sz, BT_i, n);
+                if (!std::isfinite(norm_B_i))
+                    return stop(QBStop::non_finite, Status::NonFiniteResult);
+                norm_B = std::hypot(norm_B, norm_B_i);
+                prev_err = approx_err;
+                approx_err = std::sqrt(std::abs(norm_A - norm_B)) * (std::sqrt(norm_A + norm_B) / norm_A);
+
+                // Round-off has taken over: keep the blocks before this one.
+                if ((curr_sz > 0) && (approx_err > prev_err))
+                    return finish(QBStop::error_grew);
+
+                if (o.orth_check && (RL_TEST_FAULT("qb.basis_orthogonality") || util::orthogonality_check(m, next_sz, Q, o.verbose)))
+                    return stop(QBStop::basis_orthogonality, Status::OrthogonalizationFailure);
+
+                curr_sz = next_sz;
+                rank = curr_sz;
+                b_prev = b_sz;
+
+                if (approx_err < tol)
+                    return finish(QBStop::tol_reached);
+            }
+            return finish(QBStop::rank_limit);
+        }
+
+        // A usable stop: the accepted factors must be finite.
+        Status finish(QBStop reason) {
+            const int64_t r = info_.rank;
+            if (!util::all_finite(m_, r, Q_.data(), m_) || !util::all_finite(n_, r, BT_.data(), n_))
+                return stop(QBStop::non_finite, Status::NonFiniteResult);
+            return stop(reason, Status::Success);
+        }
+
+        Options opts_;
+        Info info_;
+        int64_t m_ = 0;
+        int64_t n_ = 0;
+        RF<T, RNG> rf_;
+        util::GrowBuffer<T> A_copy_;
+        util::GrowBuffer<T> QtQi_;
+        util::GrowBuffer<T> orth_work_;
+        util::GrowBuffer<T> Q_;   ///< result: Q, m-by-rank, leading dimension m
+        util::GrowBuffer<T> BT_;  ///< result: B^T, n-by-rank, leading dimension n
 };
-
-// -----------------------------------------------------------------------------
-template <typename T, typename RNG>
-int QB<T, RNG>::call(
-    int64_t m,
-    int64_t n,
-    T* A,
-    int64_t &k,
-    int64_t b_sz,
-    T tol,
-    T* &Q,
-    T* &BT,
-    RandBLAS::RNGState<RNG> &state
-){
-    // #cols(Q) & #cols(BT) that are filled at a given iteration.
-    int64_t curr_sz = 0;
-    // #cols(Q) & #cols(BT) that will be filled at the end of a given iteration.
-    int64_t next_sz = 0;
-    tol = std::max(tol, 100 * std::numeric_limits<T>::epsilon());
-    T norm_B = 0.0;
-    T prev_err = 0.0;
-    T approx_err = 0.0;
-
-    // We require Q, B to be nullptr.
-    if(Q) free(Q);
-    if(BT) free(BT);
-    // Make sure Q, B have space for one iteration
-    Q  = ( T * ) calloc(m * b_sz, sizeof( T ) );
-    BT = ( T * ) calloc(n * b_sz, sizeof( T ) );
-    // Allocate buffers
-    T* QtQi  = ( T * ) calloc( b_sz * b_sz, sizeof( T ) );
-    T* A_cpy = ( T * ) calloc( m * n,       sizeof( T ) );
-    // Declate pointers to the iteration buffers.
-    T* Q_i;
-    T* BT_i;
-
-    // pre-compute nrom
-    T norm_A = lapack::lange(Norm::Fro, m, n, A, m);
-
-    // Copy the initial data to avoid unwanted modification
-    lapack::lacpy(MatrixType::General, m, n, A, m, A_cpy, m);
-
-    while(curr_sz < k) {
-        // Dynamically changing block size.
-        b_sz = std::min(b_sz, k - curr_sz);
-        next_sz = curr_sz + b_sz;
-        
-        // Allocate more space in Q, B, QtQi buffer if needed.
-        if (curr_sz != 0) {
-            Q    = ( T * ) realloc(Q,    next_sz * m * sizeof( T ));
-            BT   = ( T * ) realloc(BT,   next_sz * n * sizeof( T ));
-            QtQi = ( T * ) realloc(QtQi, next_sz * b_sz * sizeof( T ));
-        }
-
-        // Avoid extra buffer allocation, but be careful about pointing to the
-        // correct location.
-        Q_i = &Q[m * curr_sz];
-        BT_i = &BT[n * curr_sz];
-
-        // Calling RangeFinder
-        if(this->rf.call(m, n, A_cpy, b_sz, Q_i, state)) {
-            // RF failed
-            k = curr_sz;
-            free(A_cpy);
-            free(QtQi);
-            return 6;
-        }
-
-        if(this->orth_check) {
-            if (util::orthogonality_check(m, b_sz, Q_i, this->verbose)) {
-                // Lost orthonormality of Q
-                k = curr_sz;
-                free(A_cpy);
-                free(QtQi);
-                return 4;
-            }
-        }
-
-        // No need to reorthogonalize on the 1st pass
-        if(curr_sz != 0) {
-            // Q_i = orth(Q_i - Q(Q'Q_i))
-            blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, curr_sz, b_sz, m, (T) 1.0, Q, m, Q_i, m, (T) 0.0, QtQi, next_sz);
-            blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, m, b_sz, curr_sz, (T) -1.0, Q, m, QtQi, next_sz, (T) 1.0, Q_i, m);
-            this->orth.call(m, b_sz, Q_i);
-        }
-
-        //B_i' = A' * Q_i'
-        blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, n, b_sz, m, (T) 1.0, A_cpy, m, Q_i, m, (T) 0.0, BT_i, n);
-
-        // Updating B norm estimation
-        T norm_B_i = lapack::lange(Norm::Fro, n, b_sz, BT_i, n);
-        norm_B = std::hypot(norm_B, norm_B_i);
-        // Updating approximation error
-        prev_err = approx_err;
-        approx_err = std::sqrt(std::abs(norm_A - norm_B)) * (std::sqrt(norm_A + norm_B) / norm_A);
-
-        // Early termination - handling round-off error accumulation
-        if ((curr_sz > 0) && (approx_err > prev_err)) {
-            // Early termination - error has grown.
-            k = curr_sz;
-            free(A_cpy);
-            free(QtQi);
-            return 2;
-        }
-
-        if(this->orth_check) {
-            if (util::orthogonality_check(m, next_sz, Q, this->verbose)) {
-                // Lost orthonormality of Q
-                k = curr_sz;
-                free(A_cpy);
-                free(QtQi);
-                return 5;
-            }
-        }
-
-        // Update #cols(Q) & #cols(B)
-        curr_sz += b_sz;
-
-        // Termination criteria
-        if (approx_err < tol) {
-            // Reached the required error tol
-            k = curr_sz;
-            free(A_cpy);
-            free(QtQi);
-            return 0;
-        }
-
-        // This step is only necessary for the next iteration
-        // A = A - Q_i * B_i
-        blas::gemm(Layout::ColMajor, Op::NoTrans, Op::Trans, m, n, b_sz, (T) -1.0, Q_i, m, BT_i, n, (T) 1.0, A_cpy, m);
-    }
-
-    free(A_cpy);
-    free(QtQi);
-
-    // Reached expected rank without achieving the tolerance
-    return 3;
-}
-
-// -----------------------------------------------------------------------------
-// LinOp-templated QB implementation.
-// Wraps the input operator in a DowndatableLinOp so that every matmul
-// (including inside RS power iteration) automatically applies accumulated
-// deflation. The base operator A is never modified.
-// KEEP IN SYNC with the dense QB::call above: the two share the same blocked-QB
-// algorithm (block-size schedule, orthogonality/error-estimate logic, return
-// codes). The dense path deflates a private copy; this path applies the
-// accumulated deflation implicitly. Both preserve the input operator.
-template <typename T, typename RNG>
-template <linops::LinearOperator LinOp>
-int QB<T, RNG>::call(
-    LinOp& A_op,
-    int64_t &k,
-    int64_t b_sz,
-    T tol,
-    T norm_A,
-    T* &Q,
-    T* &BT,
-    RandBLAS::RNGState<RNG> &state
-){
-    int64_t m = A_op.n_rows;
-    int64_t n = A_op.n_cols;
-    result_capacity = 0;
-
-    randlapack_require(k > 0 && k <= std::min(m, n)) << "QB rank must be in [1, min(m,n)]";
-    if (b_sz <= 0)
-        throw Error("QB block size must be positive");
-    randlapack_require(std::isfinite(tol) && tol >= T(0)) << "QB tolerance must be finite and nonnegative";
-    randlapack_require(std::isfinite(norm_A) && norm_A > T(0)) << "QB requires a positive finite Frobenius norm";
-    auto* rf_concrete = dynamic_cast<RF<T, RNG>*>(&this->rf);
-    randlapack_require(rf_concrete != nullptr) << "operator QB requires an RF range finder";
-    auto* rs_concrete = dynamic_cast<RS<T, RNG>*>(&rf_concrete->rs);
-    randlapack_require(rs_concrete != nullptr) << "operator QB requires an RS row sketcher";
-    randlapack_require(rs_concrete->passes_over_data >= 0 && rs_concrete->passes_per_stab > 0)
-        << "RS requires nonnegative passes and positive stabilization interval";
-    b_sz = std::min(b_sz, k);
-
-    // Wrap in DowndatableLinOp: all matmuls go through this, so RS/RF
-    // automatically see the deflated operator at each iteration. It reads the
-    // accepted columns of Q and B^T in place.
-    linops::DowndatableLinOp<T, LinOp> dd_op(A_op, k);
-
-    int64_t curr_sz = 0;
-    int64_t next_sz = 0;
-    tol = std::max(tol, 100 * std::numeric_limits<T>::epsilon());
-    T norm_B = 0.0;
-    T prev_err = 0.0;
-    T approx_err = 0.0;
-
-    if(Q) free(Q);
-    if(BT) free(BT);
-    Q = nullptr;
-    BT = nullptr;
-    util::MallocBuffer<T> Q_buf, BT_buf;
-    int64_t cap = 0;
-    // Every return hands Q and B^T to the caller, who frees them with std::free.
-    auto finish = [&](int code) {
-        result_capacity = cap;
-        Q = Q_buf.release();
-        BT = BT_buf.release();
-        return code;
-    };
-    std::vector<T> QtQi(b_sz * b_sz);
-    T* Q_i;
-    T* BT_i;
-
-    while(curr_sz < k) {
-        b_sz = std::min(b_sz, k - curr_sz);
-        next_sz = curr_sz + b_sz;
-
-        if (next_sz > cap) {
-            cap = std::min(k, std::max(next_sz, 2 * cap));
-            Q_buf.grow(util::checked_mul(m, cap), m * curr_sz);
-            BT_buf.grow(util::checked_mul(n, cap), n * curr_sz);
-        }
-        // Deflate by the accepted columns, wherever the storage now lives.
-        dd_op.set_factors(Q_buf.data(), BT_buf.data(), curr_sz);
-        QtQi.resize(next_sz * b_sz);
-        T* Qp = Q_buf.data();
-
-        Q_i = &Qp[m * curr_sz];
-        BT_i = &BT_buf.data()[n * curr_sz];
-
-        // RangeFinder via LinOp path: uses the deflated operator
-        if(rf_linop(*rf_concrete, dd_op, b_sz, Q_i, state)) {
-            k = curr_sz;
-            return finish(6);
-        }
-
-        if(this->orth_check) {
-            if (util::orthogonality_check(m, b_sz, Q_i, this->verbose)) {
-                k = curr_sz;
-                return finish(4);
-            }
-        }
-
-        if(curr_sz != 0) {
-            blas::gemm(Layout::ColMajor, Op::Trans, Op::NoTrans, curr_sz, b_sz, m, (T) 1.0, Qp, m, Q_i, m, (T) 0.0, QtQi.data(), next_sz);
-            blas::gemm(Layout::ColMajor, Op::NoTrans, Op::NoTrans, m, b_sz, curr_sz, (T) -1.0, Qp, m, QtQi.data(), next_sz, (T) 1.0, Q_i, m);
-            if (this->orth.call(m, b_sz, Q_i)) {
-                k = curr_sz;
-                return finish(6);
-            }
-        }
-
-        // BT_i = A_deflated' * Q_i (through the DowndatableLinOp)
-        dd_op(Layout::ColMajor, Op::Trans, Op::NoTrans, n, b_sz, m, 1.0, Q_i, m, 0.0, BT_i, n);
-
-        T norm_B_i = lapack::lange(Norm::Fro, n, b_sz, BT_i, n);
-        norm_B = std::hypot(norm_B, norm_B_i);
-        prev_err = approx_err;
-        approx_err = std::sqrt(std::abs(norm_A - norm_B)) * (std::sqrt(norm_A + norm_B) / norm_A);
-
-        if ((curr_sz > 0) && (approx_err > prev_err)) {
-            k = curr_sz;
-            return finish(2);
-        }
-
-        if(this->orth_check) {
-            if (util::orthogonality_check(m, next_sz, Qp, this->verbose)) {
-                k = curr_sz;
-                return finish(5);
-            }
-        }
-
-        curr_sz += b_sz;
-
-        if (approx_err < tol) {
-            k = curr_sz;
-            return finish(0);
-        }
-    }
-
-    return finish(3);
-}
 
 } // end namespace RandLAPACK

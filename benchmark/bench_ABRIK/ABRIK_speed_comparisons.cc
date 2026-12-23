@@ -85,33 +85,33 @@ static const char* kUsage =
     "<precision> <output_dir> <input_file> <target_rank> <run_gesdd> <budget> <num_runs>"
     " <num_block_sizes> <block_sizes...> [sub_ratio] [use_cqrrt]";
 
-// The reference chain RSVD is built on, plus ABRIK.
+// RSVD with two PLU-stabilized power passes and CholQR orthonormalization, plus ABRIK.
 template <typename T, typename RNG>
 struct AlgorithmObjects {
-    RandLAPACK::PLUL<T> Stab;
-    RandLAPACK::RS<T, RNG> RS;
-    RandLAPACK::CholQRQ<T> Orth_RF;
-    RandLAPACK::RF<T, RNG> RF;
-    RandLAPACK::CholQRQ<T> Orth_QB;
-    RandLAPACK::QB<T, RNG> QB;
     RandLAPACK::RSVD<T, RNG> RSVD;
     RandLAPACK::ABRIK<T, RNG> ABRIK;
 
+    static typename RandLAPACK::RSVD<T, RNG>::Options rsvd_options(int64_t block_sz, T tol) {
+        typename RandLAPACK::RSVD<T, RNG>::Options o;
+        o.qb.rf.rs.passes = 2;
+        o.qb.rf.rs.passes_per_stab = 1;
+        o.qb.rf.rs.stab = RandLAPACK::StabMethod::plu;
+        o.qb.rf.orth = RandLAPACK::OrthMethod::cholqr;
+        o.qb.orth = RandLAPACK::OrthMethod::cholqr;
+        o.qb.block_size = block_sz;
+        o.qb.tol = tol;
+        return o;
+    }
+
     AlgorithmObjects(int64_t rsvd_block_sz, T tol)
-        : Stab(false, false),
-          RS(Stab, 2, 1, false, false),
-          Orth_RF(false, false),
-          RF(RS, Orth_RF, false, false),
-          Orth_QB(false, false),
-          QB(RF, Orth_QB, false, false),
-          RSVD(QB, rsvd_block_sz),
+        : RSVD(rsvd_options(rsvd_block_sz, tol)),
           ABRIK(false, false, tol)
     {}
 };
 
 // Meters the operator applications a solver makes, in columns of the block it is applied
-// to. RSVD takes its rank by reference and QB may lower it when it stops early, so an
-// analytic count of its passes can overstate what was spent; this counts them.
+// to. QB may stop below RSVD's rank bound, so an analytic count of its passes can
+// overstate what was spent; this counts them.
 template <RandLAPACK::linops::LinearOperator LinOp>
 struct CountingLinOp {
     using scalar_t = typename LinOp::scalar_t;
@@ -245,20 +245,20 @@ static void run_with_budget(
         printf("\n=== RSVD b=%ld (run %d) ===\n", (long) max_b, run);
         for (auto budget_mv : checkpoint_matvecs) {
             int64_t k_r = std::min(std::max((int64_t) 1, budget_mv / 2), std::min(m, n));
-            T *U_r = nullptr, *V_r = nullptr, *S_r = nullptr;
             auto state_rsvd = state_run;
             CountingLinOp<LinOp> counted(A_op);
             auto t0 = steady_clock::now();
-            int status = algs.RSVD.call(counted, norm_A, k_r, tol, U_r, S_r, V_r, state_rsvd);
+            const bool ok = algs.RSVD.call(counted, norm_A, k_r, state_rsvd) == RandLAPACK::Status::Success;
             int64_t dur_rsvd = duration_cast<microseconds>(steady_clock::now() - t0).count();
-            int64_t k_res = (status == 0) ? std::min(target_rank, k_r) : 0;
-            T err_rsvd = (status == 0)
-                ? RandLAPACK::linops::svd_residual<T>(A_op, U_r, V_r, S_r, k_res)
+            k_r = algs.RSVD.info().rank;
+            int64_t k_res = ok ? std::min(target_rank, k_r) : 0;
+            T err_rsvd = ok
+                ? RandLAPACK::linops::svd_residual<T>(A_op, algs.RSVD.U().data, algs.RSVD.V().data,
+                                                      algs.RSVD.S().data, k_res)
                 : std::numeric_limits<T>::infinity();
-            free(U_r); free(V_r); free(S_r);
             outfile << run << ", RSVD, " << max_b << ", " << budget_mv << ", "
                     << counted.columns_applied << ", " << err_rsvd << ", " << dur_rsvd << ", "
-                    << k_res << ", " << (status == 0 ? "done" : "failed") << "\n";
+                    << k_res << ", " << (ok ? "done" : "failed") << "\n";
             outfile.flush();
             printf("  mv_req=%ld  mv_actual=%ld  k_r=%ld  err=%e  t=%lld us\n", (long) budget_mv,
                    (long) counted.columns_applied, (long) k_r, (double) err_rsvd, (long long) dur_rsvd);

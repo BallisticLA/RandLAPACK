@@ -152,29 +152,17 @@ Status stabilize(StabMethod method, int64_t m, int64_t k, T* A, int64_t lda, T* 
 
 } // namespace orth
 
-template <typename T>
-class Stabilization {
-    public:
-        virtual ~Stabilization() {}
-
-        virtual int call(
-            int64_t m,
-            int64_t k,
-            T* A
-        ) = 0;
-};
-
 // Orthogonalizer objects for SYRF, REVD2 and the Nystrom preconditioner, which take one as a template
 // argument. Each call allocates its scratch and returns 0 on success, 1 otherwise; new code calls the
 // functions in RandLAPACK::orth.
 
 /// Cholesky QR, Q factor only (orth::cholqr).
 template <typename T>
-class CholQRQ : public Stabilization<T> {
+class CholQRQ {
     public:
         CholQRQ(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        int call(int64_t m, int64_t k, T* A) override {
+        int call(int64_t m, int64_t k, T* A) {
             auto R = util::make_buffer<T>(util::checked_mul(k, k));
             return orth::cholqr(m, k, A, m, R.get(), cond_check, verbose) == Status::Success ? 0 : 1;
         }
@@ -185,11 +173,11 @@ class CholQRQ : public Stabilization<T> {
 
 /// Householder QR, Q factor only (orth::hqr).
 template <typename T>
-class HQRQ : public Stabilization<T> {
+class HQRQ {
     public:
         HQRQ(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        int call(int64_t m, int64_t k, T* A) override {
+        int call(int64_t m, int64_t k, T* A) {
             auto tau = util::make_buffer<T>(k);
             return orth::hqr(m, k, A, m, tau.get()) == Status::Success ? 0 : 1;
         }
@@ -200,11 +188,11 @@ class HQRQ : public Stabilization<T> {
 
 /// Partially pivoted LU, row-permuted L factor only (orth::plu).
 template <typename T>
-class PLUL : public Stabilization<T> {
+class PLUL {
     public:
         PLUL(bool c_check, bool verb) : cond_check(c_check), verbose(verb) {}
 
-        int call(int64_t m, int64_t k, T* A) override {
+        int call(int64_t m, int64_t k, T* A) {
             auto ipiv = util::make_buffer<int64_t>(k);
             return orth::plu(m, k, A, m, ipiv.get()) == Status::Success ? 0 : 1;
         }

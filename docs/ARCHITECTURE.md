@@ -141,10 +141,11 @@ the bullets below, it wins.
   parameters, then run with `call(...)`. A few, such as `hqrrp` and
   `krill_full_rpchol`, are free functions.
 - **Buffers.** Outputs and workspaces are raw buffers. New code uses no
-  `std::vector` for anything sized by the problem, and passes an output the
-  routine allocates or grows as a pointer reference (`T*&`), as `RSVD::call`
-  does with its factors. Some older routines, such as `REVD2`, still use
-  `std::vector`.
+  `std::vector` for anything sized by the problem. An output whose size
+  depends on the rank reached is owned by the driver and read through a
+  view, as `RSVD` does with its factors; some older routines still pass such
+  an output as a pointer reference (`T*&`), and some, such as `REVD2`, still
+  use `std::vector`.
 - **Errors.** New code throws rather than asserts: `randlapack_require(...)`
   throws `RandLAPACK::Error`, with a message that states what was violated
   and the offending values.

@@ -58,28 +58,28 @@ class TestQB : public ::testing::Test
             }
     };
 
+    // PLU-stabilized row sketch, CholQR orthonormalization in the range finder and in QB.
     template <typename T, typename RNG>
-    struct algorithm_objects {
-        RandLAPACK::PLUL<T> Stab;
-        RandLAPACK::RS<T, RNG> RS;
-        RandLAPACK::CholQRQ<T> Orth_RF;
-        RandLAPACK::RF<T, RNG> RF;
-        RandLAPACK::CholQRQ<T> Orth_QB;
-        RandLAPACK::QB<T, RNG> QB;
-
-        algorithm_objects(bool verbose, 
-                            bool cond_check, 
-                            bool orth_check, 
-                            int64_t p, 
-                            int64_t passes_per_iteration) :
-                            Stab(cond_check, verbose),
-                            RS(Stab, p, passes_per_iteration, verbose, cond_check),
-                            Orth_RF(cond_check, verbose),
-                            RF(RS, Orth_RF, verbose, cond_check),
-                            Orth_QB(cond_check, verbose),
-                            QB(RF, Orth_QB, verbose, orth_check)
-                            {}
-    };
+    static typename RandLAPACK::QB<T, RNG>::Options qb_options(
+        bool verbose, bool cond_check, bool orth_check, int64_t p, int64_t passes_per_iteration,
+        int64_t block_sz, T tol) {
+        typename RandLAPACK::QB<T, RNG>::Options o;
+        o.rf.rs.passes = p;
+        o.rf.rs.passes_per_stab = passes_per_iteration;
+        o.rf.rs.stab = RandLAPACK::StabMethod::plu;
+        o.rf.rs.cond_check = cond_check;
+        o.rf.rs.verbose = verbose;
+        o.rf.orth = RandLAPACK::OrthMethod::cholqr;
+        o.rf.cond_check = cond_check;
+        o.rf.verbose = verbose;
+        o.orth = RandLAPACK::OrthMethod::cholqr;
+        o.cond_check = cond_check;
+        o.orth_check = orth_check;
+        o.verbose = verbose;
+        o.block_size = block_sz;
+        o.tol = tol;
+        return o;
+    }
 
     template <typename T>
     static void svd_and_copy_computational_helper(QBTestData<T> &all_data) {
@@ -104,12 +104,10 @@ class TestQB : public ::testing::Test
     /// 2. B - \transpose{Q}A
     /// 3. I - \transpose{Q}Q
     /// 4. A_k - QB = U_k\Sigma_k\transpose{V_k} - QB
-    template <typename T, typename RNG, typename alg_type>
+    template <typename T, typename RNG>
     static void test_QB2_low_exact_rank(
-        int64_t block_sz, 
-        T tol,  
         QBTestData<T> &all_data,
-        alg_type &all_algs,
+        RandLAPACK::QB<T, RNG> &QB,
         RandBLAS::RNGState<RNG> &state) {
 
         auto m = all_data.row;
@@ -125,15 +123,11 @@ class TestQB : public ::testing::Test
         T* S_dat = all_data.S.data();
         T* VT_dat = all_data.VT.data();
 
-        T* Q  = nullptr;
-        T* BT = nullptr;
+        ASSERT_EQ(QB.call(m, n, all_data.A.data(), m, k, state), RandLAPACK::Status::Success);
+        k = QB.info().rank;
 
-        // Regular QB2 call
-        all_algs.QB.call(m, n,  all_data.A.data(), k, block_sz, tol, Q, BT, state);
-
-        // Reassing pointers because Q, B have been resized
-        T* Q_dat = Q;
-        T* BT_dat = BT;
+        const T* Q_dat = QB.Q().data;
+        const T* BT_dat = QB.BT().data;
         T* BT_cpy_dat = all_data.BT_cpy.data();
 
         std::cout << "Inner dimension of QB: " << std::left << std::setw(25) << k << "\n";
@@ -174,8 +168,6 @@ class TestQB : public ::testing::Test
         T norm_test_4 = lapack::lange(Norm::Fro, m, n, A_hat_dat, m);
         std::cout << "FRO NORM OF A_k - QB:  " << std::scientific << norm_test_4 << "\n";
         ASSERT_NEAR(norm_test_4, 0, test_tol);
-        free(Q);
-        free(BT);
     }
 
     /// k = min(m, n) test for CholQRCP:
@@ -183,11 +175,10 @@ class TestQB : public ::testing::Test
     // Checks for whether ||A-QB||_F <= tol * ||A||_F if tol > 0.
     template <typename T, typename RNG>
     static void test_QB2_k_eq_min(
-        int64_t block_sz, 
-        T tol, 
-        T &norm_A, 
+        T tol,
+        T &norm_A,
         QBTestData<T> &all_data,
-        algorithm_objects<T, RNG> &all_algs,
+        RandLAPACK::QB<T, RNG> &QB,
         RandBLAS::RNGState<RNG> &state) {
 
         auto m = all_data.row;
@@ -196,19 +187,19 @@ class TestQB : public ::testing::Test
         int64_t k_est = std::min(m, n);
 
         T* A_dat = all_data.A.data();
-        T* Q_dat = all_data.Q.data();
-        T* BT_dat = all_data.BT.data();
         T* A_hat_dat = all_data.A_hat.data();
 
-        T* Q = nullptr;
-        T* BT = nullptr;
+        // Past A's exact rank the blocks orthonormalize rounding noise, and an orthogonality or Cholesky
+        // check may stop QB there; the columns it accepted must still reproduce A.
+        auto status = QB.call(m, n, all_data.A.data(), m, k_est, state);
+        if (status != RandLAPACK::Status::Success) {
+            EXPECT_TRUE(status == RandLAPACK::Status::OrthogonalizationFailure || status == RandLAPACK::Status::CholeskyFailure);
+            ASSERT_GE(QB.info().rank, all_data.rank);
+        }
+        k_est = QB.info().rank;
 
-        // Regular QB2 call
-        all_algs.QB.call(m, n, all_data.A.data(), k_est, block_sz, tol, Q, BT, state);
-
-        // Reassing pointers because Q, B have been resized
-        Q_dat  = Q;
-        BT_dat = BT;
+        const T* Q_dat  = QB.Q().data;
+        const T* BT_dat = QB.BT().data;
 
         std::cout << "Inner dimension of QB: " << k_est << "\n";
 
@@ -230,8 +221,6 @@ class TestQB : public ::testing::Test
             std::cout << "FRO NORM OF A:         " << std::scientific << norm_A << "\n";
             EXPECT_TRUE(norm_test_1 <= (tol * norm_A));
         }
-        free(Q);
-        free(BT);
     }
 };
 
@@ -252,7 +241,7 @@ TEST_F(TestQB, Polynomial_Decay_general1)
     bool orth_check = true;
 
     auto all_data = new QBTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration);
+    RandLAPACK::QB<double, RNG> QB(qb_options<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz, tol));
     
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2025;
@@ -261,10 +250,9 @@ TEST_F(TestQB, Polynomial_Decay_general1)
     RandLAPACK::gen::mat_gen(m_info, (*all_data).A.data(), state);
 
     svd_and_copy_computational_helper(*all_data);
-    test_QB2_low_exact_rank(block_sz, tol, *all_data, *all_algs, state);
+    test_QB2_low_exact_rank(*all_data, QB, state);
 
     delete all_data;
-    delete all_algs;
 }
 
 
@@ -285,7 +273,7 @@ TEST_F(TestQB, Polynomial_Decay_general2)
     bool orth_check = true;
 
     auto all_data = new QBTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration);
+    RandLAPACK::QB<double, RNG> QB(qb_options<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz, tol));
 
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 6.7;
@@ -294,10 +282,9 @@ TEST_F(TestQB, Polynomial_Decay_general2)
     RandLAPACK::gen::mat_gen(m_info, (*all_data).A.data(), state);
     
     svd_and_copy_computational_helper(*all_data);
-    test_QB2_low_exact_rank(block_sz, tol, *all_data, *all_algs, state);
+    test_QB2_low_exact_rank(*all_data, QB, state);
 
     delete all_data;
-    delete all_algs;
 }
 
 TEST_F(TestQB, Polynomial_Decay_zero_tol1)
@@ -317,7 +304,7 @@ TEST_F(TestQB, Polynomial_Decay_zero_tol1)
     bool orth_check = true;
 
     auto all_data = new QBTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration);
+    RandLAPACK::QB<double, RNG> QB(qb_options<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz, tol));
   
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2025;
@@ -326,10 +313,9 @@ TEST_F(TestQB, Polynomial_Decay_zero_tol1)
     RandLAPACK::gen::mat_gen(m_info, (*all_data).A.data(), state);
 
     double norm_A = lapack::lange(Norm::Fro, m, n, (*all_data).A.data(), m);
-    test_QB2_k_eq_min(block_sz, tol, norm_A, *all_data, *all_algs, state);
+    test_QB2_k_eq_min(tol, norm_A, *all_data, QB, state);
 
     delete all_data;
-    delete all_algs;
 }
 
 TEST_F(TestQB, Polynomial_Decay_zero_tol2)
@@ -349,7 +335,7 @@ TEST_F(TestQB, Polynomial_Decay_zero_tol2)
     bool orth_check = true;
 
     auto all_data = new QBTestData<double>(m, n, k);
-    auto all_algs = new algorithm_objects<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration);
+    RandLAPACK::QB<double, RNG> QB(qb_options<double, RNG>(verbose, cond_check, orth_check, p, passes_per_iteration, block_sz, tol));
 
     RandLAPACK::gen::mat_gen_info<double> m_info(m, n, RandLAPACK::gen::polynomial);
     m_info.cond_num = 2025;
@@ -358,8 +344,7 @@ TEST_F(TestQB, Polynomial_Decay_zero_tol2)
     RandLAPACK::gen::mat_gen(m_info, (*all_data).A.data(), state);
 
     double norm_A = lapack::lange(Norm::Fro, m, n, (*all_data).A.data(), m);
-    test_QB2_k_eq_min(block_sz, tol, norm_A, *all_data, *all_algs, state);
+    test_QB2_k_eq_min(tol, norm_A, *all_data, QB, state);
 
     delete all_data;
-    delete all_algs;
 }
