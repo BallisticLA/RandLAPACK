@@ -42,6 +42,7 @@ if (GTest_FOUND)
         drivers/test_krill.cc
         drivers/test_rsvd.cc
         drivers/test_rsvd_linop.cc
+        drivers/test_rs_rf_qb_rsvd.cc
         drivers/test_cqrrpt.cc
         drivers/test_cqrrt.cc
         drivers/test_bqrrp.cc
