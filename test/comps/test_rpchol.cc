@@ -162,3 +162,31 @@ TEST_F(TestRPCholesky, test_exact_kahan_gram_b3) {
         run_exact_kahan_gram<T>(12,  3, i);
     }
 }
+
+// A RandBLAS error that the CDF update does not recognize reaches the caller instead of being reported as success.
+// The fault point throws one there; without it the same call completes at the requested rank. The recognized errors
+// still end the loop quietly: the exact tests above finish with a zero diagonal, which raises "sum >=".
+TEST_F(TestRPCholesky, unrecognized_randblas_error_is_rethrown) {
+    int64_t n = 10, b = 2;
+    std::vector<float> Avec(n * n, 0.0f);
+    for (int64_t i = 0; i < n; ++i)
+        Avec[i + n * i] = (float) (i + 1);
+    float* Abuff = Avec.data();
+    auto A = [Abuff, n](int64_t i, int64_t j) { return Abuff[i + n * j]; };
+
+    for (bool fault : {false, true}) {
+        SCOPED_TRACE(fault ? "fault" : "no fault");
+        int64_t k = 4;
+        std::vector<float> F(n * k, 0.0f);
+        std::vector<int64_t> S(k, -1);
+        RandBLAS::RNGState state(7);
+        if (fault) {
+            RandLAPACK::test_hooks::fault = [](const char* name) { return std::string(name) == "rp_cholesky.cdf_error"; };
+            EXPECT_THROW(RandLAPACK::rp_cholesky(n, A, k, S.data(), F.data(), b, state), RandBLAS::Error);
+        } else {
+            EXPECT_NO_THROW(RandLAPACK::rp_cholesky(n, A, k, S.data(), F.data(), b, state));
+            EXPECT_EQ(k, 4);
+        }
+        RandLAPACK::test_hooks::fault = nullptr;
+    }
+}
