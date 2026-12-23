@@ -803,3 +803,31 @@ TEST_F(TestBlockLanczosQFA, BlockQFAGaussSideScaleDiverges) {
 }
 
 } // namespace
+
+TEST(BlockQFAContracts, LastPivotCanInvalidateTheBracket) {
+    // The first Rayleigh quotient is positive. Only the final pivot
+    // exposes the negative eigenvalue, even for a constant function.
+    const double diag[] = {-1, 3}, b[] = {1, 1};
+    RandLAPACK::linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::BlockLanczosQFA<double> qfa;
+    qfa.adaptive = true;
+    double out;
+    qfa.call(A, b, 2, 1, [](double) { return 1.0; }, 2, &out);
+    EXPECT_FALSE(qfa.certified);
+    EXPECT_FALSE(qfa.bracket_evaluated);
+    EXPECT_EQ(qfa.d_used, 2);
+    EXPECT_NEAR(out, 2.0, 1e-14);
+}
+
+TEST(BlockQFAContracts, RejectsInvalidWindowAndDimensions) {
+    const double diag[] = {1, 2}, b[] = {1, 1};
+    RandLAPACK::linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::BlockLanczosQFA<double> qfa;
+    auto f = [](double x) { return x; };
+    double out;
+    qfa.adaptive = true;
+    EXPECT_THROW(qfa.call(A, b, 1, 1, f, 2, &out), std::invalid_argument);
+    qfa.stop_rule = RandLAPACK::BlockQFAStop::Window;
+    qfa.adaptive_delay = -1;
+    EXPECT_THROW(qfa.call(A, b, 2, 1, f, 2, &out), std::invalid_argument);
+}
