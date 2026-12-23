@@ -63,6 +63,7 @@ if (GTest_FOUND)
         linops/test_sparse_sym_linop.cc
         linops/test_linops.cc
         linops/test_downdatable_linop.cc
+        linops/test_linop_beta_zero.cc
         linops/test_power_linop.cc
         linops/test_transposed_linop.cc
         linops/test_vstack_linop.cc
