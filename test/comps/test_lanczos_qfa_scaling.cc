@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 TEST(TestLanczosQFAScaling, TinyPsdOperatorDoesNotCertifyFalseBreakdown) {
     const double eigenvalues[] = {1e-200, 4e-200};
@@ -37,4 +39,34 @@ TEST(TestLanczosQFAScaling, AdaptiveLargeInputKeepsFiniteQuadraticForm) {
     EXPECT_TRUE(std::isfinite(qfa.radau_val[0]));
     EXPECT_LE(qfa.radau_val[0], 6e290);
     EXPECT_GE(out, 6e290);
+}
+
+TEST(TestLanczosQFAScaling, RejectsInvalidInputsBeforeCertifying) {
+    const double diag[] = {1, 2};
+    const double b[] = {1, 1};
+    RandLAPACK::linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::LanczosQFA<double> qfa;
+    qfa.adaptive = true;
+    auto f = [](double x) { return x; };
+    double out;
+    EXPECT_THROW(qfa.call(A, b, 1, 1, f, 2, &out), std::invalid_argument);
+    EXPECT_THROW(qfa.call(A, b, 2, 0, f, 2, &out), std::invalid_argument);
+    qfa.adaptive_rtol = std::numeric_limits<double>::infinity();
+    EXPECT_THROW(qfa.call(A, b, 2, 1, f, 2, &out), std::invalid_argument);
+    qfa.adaptive_rtol = 1e-6;
+    const double bad[] = {std::numeric_limits<double>::quiet_NaN(), 1};
+    EXPECT_THROW(qfa.call(A, bad, 2, 1, f, 2, &out), std::domain_error);
+    EXPECT_FALSE(qfa.all_certified);
+    qfa.call(A, b, 2, 1, f, 2, &out);
+    EXPECT_NEAR(out, 3.0, 1e-14);
+}
+
+TEST(TestLanczosQFAScaling, SubnormalResidualDoesNotOverflowReciprocal) {
+    const double a = std::numeric_limits<double>::min() / 16;
+    const double diag[] = {a, 4 * a}, b[] = {1, 1};
+    RandLAPACK::linops::DiagSymLinOp<double> A(2, diag);
+    RandLAPACK::LanczosQFA<double> qfa;
+    double out;
+    qfa.call(A, b, 2, 1, [](double x) { return std::sqrt(x); }, 2, &out);
+    EXPECT_NEAR(out / std::sqrt(a), 3.0, 1e-12);
 }

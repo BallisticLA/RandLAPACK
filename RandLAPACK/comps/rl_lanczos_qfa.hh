@@ -4,6 +4,7 @@
 #include "rl_lapackpp.hh"
 #include "rl_linops.hh"
 #include "rl_util.hh"
+#include "rl_memory.hh"
 
 #include <RandBLAS.hh>
 #include <chrono>
@@ -58,7 +59,9 @@ namespace RandLAPACK {
 /// delay window and no plateau risk: the column stops at the first CHECKED
 /// depth t ≥ 2 with |U_t − L_t| ≤ adaptive_rtol·scale, where
 /// scale = max(|U_t|, |L_t|, tiny) guards the convergence floor, and
-/// adaptive_rtol is a CERTIFIED relative error, not a target scale. Checks
+/// adaptive_rtol bounds the gap relative to that scale. For nonnegative
+/// brackets and rtol < 1, the corresponding bound relative to the exact
+/// value is rtol / (1 - rtol) when the floor is inactive. Checks
 /// follow a geometric cadence (see due_for_check), so the stop lands at the
 /// first checked depth past certifiability, at most ~1.5x beyond it, and
 /// never before t = 2. The corner entry needs no
@@ -86,7 +89,7 @@ class LanczosQFA {
 public:
     // ---- certified adaptive stopping controls ------------------------------
     bool    adaptive      = false;   ///< per-column Gauss-Radau certified stop
-    T       adaptive_rtol = (T)1e-2; ///< certified relative-error tolerance
+    T       adaptive_rtol = (T)1e-2; ///< relative bracket-width tolerance
     int64_t check_every   = 1;       ///< 1 = geometric check ladder; >1 = fixed stride (checks at t ≥ 2 either way)
 
     // ---- outputs of the last call ------------------------------------------
@@ -102,10 +105,10 @@ public:
 
     bool    all_certified = false;   ///< every column certified before the cap
     /// Per-column results, indexed by the ORIGINAL column of B (length s):
-    int64_t* t_used    = nullptr; int64_t t_used_sz    = 0; ///< depth per column
-    T*       gauss_val = nullptr; int64_t gauss_val_sz = 0; ///< final U (== out)
-    T*       radau_val = nullptr; int64_t radau_val_sz = 0; ///< final L (0 if unchecked)
-    uint8_t* certified = nullptr; int64_t certified_sz = 0; ///< 1 = bracket closed
+    int64_t* t_used = nullptr; ///< depth per column
+    T* gauss_val = nullptr; ///< final U (== out)
+    T* radau_val = nullptr; ///< final L (0 if unchecked)
+    uint8_t* certified = nullptr; ///< 1 = bracket closed
 
     // ---- internal buffers (grown, never shrunk) ----------------------------
     // qbuf: 3 rolling n×s slices (q_prev / q_cur / matvec target, roles rotate).
@@ -115,22 +118,22 @@ public:
     // radau_corner: per-column exact Radau corner α̂_t = β_{t−1}²/d_{t−1}, saved
     //   at the pivot update so evaluate_pair never reconstructs it by subtraction.
     // col_of_slot: original column held by each active slot (compaction map).
-    T*       qbuf        = nullptr; int64_t qbuf_sz        = 0;
-    T*       alpha       = nullptr; int64_t alpha_sz       = 0;
-    T*       beta        = nullptr; int64_t beta_sz        = 0;
-    T*       normb       = nullptr; int64_t normb_sz       = 0;
-    T*       ldl_piv     = nullptr; int64_t ldl_piv_sz     = 0;
-    T*       radau_corner= nullptr; int64_t radau_corner_sz= 0;
-    uint8_t* cert_ok     = nullptr; int64_t cert_ok_sz     = 0; ///< pivot chain still PD
-    int64_t* col_of_slot = nullptr; int64_t col_of_slot_sz = 0;
-    T*       workspace   = nullptr; int64_t workspace_sz   = 0; ///< per-slot stevd scratch
+    T* qbuf = nullptr;
+    T* alpha = nullptr;
+    T* beta = nullptr;
+    T* normb = nullptr;
+    T* ldl_piv = nullptr;
+    T* radau_corner = nullptr;
+    uint8_t* cert_ok = nullptr; ///< pivot chain still PD
+    int64_t* col_of_slot = nullptr;
+    T* workspace = nullptr; ///< per-slot stevd scratch
     int64_t  ws_depth    = 0;       ///< current slot stride basis: each slot holds ws_depth² + 2·ws_depth
     // Scratch for the fused panel kernels (see the [panel kernels] note below):
     // per-thread partial column sums, and slot-indexed coefficient vectors.
-    T*       panel_par   = nullptr; int64_t panel_par_sz   = 0; ///< nthreads * s partials
-    T*       slot_a      = nullptr; int64_t slot_a_sz      = 0; ///< alpha gathered by SLOT
-    T*       slot_b      = nullptr; int64_t slot_b_sz      = 0; ///< beta  gathered by SLOT
-    T*       slot_v      = nullptr; int64_t slot_v_sz      = 0; ///< dots / sumsq / inverse scales
+    T* panel_par = nullptr; ///< nthreads * s partials
+    T* slot_a = nullptr; ///< alpha gathered by SLOT
+    T* slot_b = nullptr; ///< beta  gathered by SLOT
+    T* slot_v = nullptr; ///< dots / sumsq / inverse scales
 
     // Profiling, matching the LanczosFA-family surface. Slots: {matvec,
     // run_lanczos, apply, rest, total} µs; `apply` is all certificate checks
@@ -148,13 +151,26 @@ public:
     LanczosQFA(const LanczosQFA&)            = delete;
     LanczosQFA& operator=(const LanczosQFA&) = delete;
 
-    ~LanczosQFA() {
-        delete[] qbuf; delete[] alpha; delete[] beta; delete[] normb;
-        delete[] ldl_piv; delete[] radau_corner; delete[] cert_ok; delete[] col_of_slot;
-        delete[] t_used; delete[] gauss_val; delete[] radau_val;
-        delete[] certified; delete[] workspace;
-        delete[] panel_par; delete[] slot_a; delete[] slot_b; delete[] slot_v;
-    }
+private:
+    util::GrowBuffer<int64_t> t_used_storage;
+    util::GrowBuffer<T> gauss_val_storage;
+    util::GrowBuffer<T> radau_val_storage;
+    util::GrowBuffer<uint8_t> certified_storage;
+    util::GrowBuffer<T> qbuf_storage;
+    util::GrowBuffer<T> alpha_storage;
+    util::GrowBuffer<T> beta_storage;
+    util::GrowBuffer<T> normb_storage;
+    util::GrowBuffer<T> ldl_piv_storage;
+    util::GrowBuffer<T> radau_corner_storage;
+    util::GrowBuffer<uint8_t> cert_ok_storage;
+    util::GrowBuffer<int64_t> col_of_slot_storage;
+    util::GrowBuffer<T> workspace_storage;
+    util::GrowBuffer<T> panel_par_storage;
+    util::GrowBuffer<T> slot_a_storage;
+    util::GrowBuffer<T> slot_b_storage;
+    util::GrowBuffer<T> slot_v_storage;
+
+public:
 
     // ------------------------------------------------------------------
     /// Compute out[j] = B[:,j]ᵀ f(A) B[:,j] for j = 0..s−1 (length-s vector).
@@ -173,28 +189,33 @@ public:
         _t_matvec_us = 0;
         if (timing) t_start = steady_clock::now();
 
+        all_certified = false;
+        if (n <= 0 || n != A.dim || s <= 0)
+            throw std::invalid_argument("LanczosQFA: expected n == A.dim > 0 and s > 0");
+        if (adaptive && (!std::isfinite(adaptive_rtol) || adaptive_rtol < T(0)))
+            throw std::invalid_argument("LanczosQFA: adaptive_rtol must be finite and nonnegative");
         if (d < 1) throw std::invalid_argument("LanczosQFA: depth d must be >= 1.");
         if (check_every < 1) throw std::invalid_argument("LanczosQFA: check_every must be >= 1.");
 
         // [setup] buffers + per-column output state.
-        util::upsize(qbuf,        qbuf_sz,        3 * n * s);
-        util::upsize(alpha,       alpha_sz,       d * s);
-        util::upsize(beta,        beta_sz,        d * s);
-        util::upsize(normb,       normb_sz,       s);
-        util::upsize(ldl_piv,     ldl_piv_sz,     s);
-        util::upsize(radau_corner, radau_corner_sz, s);
-        util::upsize(cert_ok,     cert_ok_sz,     s);
-        util::upsize(col_of_slot, col_of_slot_sz, s);
-        util::upsize(t_used,      t_used_sz,      s);
-        util::upsize(gauss_val,   gauss_val_sz,   s);
-        util::upsize(radau_val,   radau_val_sz,   s);
-        util::upsize(certified,   certified_sz,   s);
+        qbuf = qbuf_storage.ensure(util::checked_mul(3, util::checked_mul(n, s)));
+        alpha = alpha_storage.ensure(util::checked_mul(d, s));
+        beta = beta_storage.ensure(util::checked_mul(d, s));
+        normb = normb_storage.ensure(s);
+        ldl_piv = ldl_piv_storage.ensure(s);
+        radau_corner = radau_corner_storage.ensure(s);
+        cert_ok = cert_ok_storage.ensure(s);
+        col_of_slot = col_of_slot_storage.ensure(s);
+        t_used = t_used_storage.ensure(s);
+        gauss_val = gauss_val_storage.ensure(s);
+        radau_val = radau_val_storage.ensure(s);
+        certified = certified_storage.ensure(s);
         // Eigensolve scratch: per slot, an alpha copy + beta copy + eigenvector
         // matrix Z. Indexed by the loop variable j < act <= s, NOT by thread
         // id, so it needs s slots - not nthreads. Sizing it by nthreads
         // cost 112 * d^2 = 4.34 GB at d = 2226 on a 112-core node while at most
         // s of those slots could ever be live (28x over-allocation at the auto
-        // tier's probe BLOCK b = 4), re-mapped on every call by util::upsize.
+        // tier's probe BLOCK b = 4), with redundant per-thread scratch.
         // Adaptive runs additionally size each slot by the depth actually
         // EVALUATED, not the cap: columns typically certify at depths far below
         // d, and an upfront s * (d^2 + 2d) allocation is 1.6 GB at d = 2226,
@@ -209,13 +230,13 @@ public:
             ws_depth = 0;
         } else {
             ws_depth = d;
-            util::upsize(workspace, workspace_sz, s * slot_stride());
+            workspace = workspace_storage.ensure(util::checked_mul(s, slot_stride()));
         }
         // Partials are cache-line padded per thread (see partial_stride).
-        util::upsize(panel_par, panel_par_sz, (int64_t)nthreads * partial_stride(s));
-        util::upsize(slot_a,    slot_a_sz,    s);
-        util::upsize(slot_b,    slot_b_sz,    s);
-        util::upsize(slot_v,    slot_v_sz,    s);
+        panel_par = panel_par_storage.ensure(util::checked_mul(nthreads, partial_stride(s)));
+        slot_a = slot_a_storage.ensure(s);
+        slot_b = slot_b_storage.ensure(s);
+        slot_v = slot_v_storage.ensure(s);
         // The rolling slices are always overwritten before numerical use; this
         // memset only keeps retire_slot's slice copies (which can precede the
         // first write of w, and of q_prev at t = 1) off indeterminate heap so
@@ -240,9 +261,15 @@ public:
         int64_t act = s;
         for (int64_t j = 0; j < act; /* advance inside */) {
             T nrm = blas::nrm2(n, q_cur + j * n, 1);
+            if (!std::isfinite(nrm))
+                throw std::domain_error("LanczosQFA: nonfinite input norm");
             if (nrm > (T)0) {
                 normb[col_of_slot[j]] = nrm;
-                blas::scal(n, (T)1.0 / nrm, q_cur + j * n, 1);
+                if (nrm < std::numeric_limits<T>::min()) {
+                    for (int64_t i = 0; i < n; ++i) q_cur[j * n + i] /= nrm;
+                } else {
+                    blas::scal(n, (T)1.0 / nrm, q_cur + j * n, 1);
+                }
                 ++j;
             } else {
                 const int64_t col = col_of_slot[j];
@@ -276,6 +303,8 @@ public:
             for (int64_t j = 0; j < act; ++j) {
                 const int64_t col = col_of_slot[j];
                 const T a = slot_v[j];
+                if (!std::isfinite(a))
+                    throw std::domain_error("LanczosQFA: nonfinite Rayleigh quotient");
                 alpha[col * d + (t - 1)] = a;   // always: Gauss quadrature needs α
                 // The LDLᵀ pivot chain feeds ONLY the Gauss-Radau certificate;
                 // skip it entirely on a fixed-depth (!adaptive) run.
@@ -352,19 +381,29 @@ public:
                 const T nrm = std::isnormal(slot_v[j])
                     ? std::sqrt(slot_v[j])
                     : blas::nrm2(n, w + j * n, 1);
+                if (!std::isfinite(nrm))
+                    throw std::domain_error("LanczosQFA: nonfinite residual norm");
                 beta[col * d + (t - 1)] = nrm;
                 // Breakdown threshold: relative to the local scale |α_t|, not
                 // exact zero. A tiny-but-nonzero β is the normal floating-point
                 // signature of an invariant subspace; dividing through would
                 // continue the recurrence on amplified roundoff.
                 if (nrm > std::numeric_limits<T>::epsilon() * std::abs(slot_a[j])) {
-                    slot_v[j] = (T)1.0 / nrm;      // scale factor for the pass below
+                    if (nrm < std::numeric_limits<T>::min()) {
+                        // Divide directly when forming the reciprocal could overflow.
+                        for (int64_t i = 0; i < n; ++i) w[j * n + i] /= nrm;
+                        slot_v[j] = T(0);  // already normalized
+                    } else {
+                        slot_v[j] = T(1) / nrm;
+                    }
                 } else {
                     slot_v[j] = (T)0;              // leave the column untouched
                     // Breakdown: certify with the exact depth-t value.
                     ensure_eval_ws(t, s);          // serial loop: safe to resize here
                     T U;
                     evaluate_gauss(f, col, t, d, U);
+                    if (!std::isfinite(U))
+                        throw std::domain_error("LanczosQFA: nonfinite value at breakdown");
                     certified[col] = 1; t_used[col] = t;
                     gauss_val[col] = U; radau_val[col] = U;
                 }
@@ -641,9 +680,8 @@ private:
         bool closed = false;
         if (adaptive && t >= 2 && cert_ok[col]) {
             evaluate_pair(f, col, t, d, U, L);
-            const T hi = std::max(U, L), lo = std::min(U, L);
-            const T scale = std::max(std::abs(hi), std::numeric_limits<T>::min());
-            closed = hi - lo <= adaptive_rtol * scale;
+            const T scale = std::max({std::abs(U), std::abs(L), std::numeric_limits<T>::min()});
+            closed = std::isfinite(U) && std::isfinite(L) && std::abs(U - L) <= adaptive_rtol * scale;
             if (final || closed) radau_val[col] = L;
         } else {
             evaluate_gauss(f, col, t, d, U);
@@ -761,13 +799,15 @@ private:
     /// alpha/beta histories in.
     void ensure_eval_ws(int64_t t, int64_t s) {
         if (t > ws_depth) ws_depth = t;
-        util::upsize(workspace, workspace_sz, s * slot_stride());
+        workspace = workspace_storage.ensure(util::checked_mul(s, slot_stride()));
     }
 
     /// Per-slot scratch stride: alpha copy + beta copy + the t×t
     /// eigenvector matrix (stevd).
     int64_t slot_stride() const {
-        return ws_depth * ws_depth + 2 * ws_depth;
+        const auto square = util::checked_mul(ws_depth, ws_depth);
+        randlapack_require(square <= std::numeric_limits<int64_t>::max() - 2 * ws_depth);
+        return square + 2 * ws_depth;
     }
 
     /// Eigensolve scratch for the column `col`. Indexed by COLUMN, not thread
