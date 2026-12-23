@@ -27,8 +27,8 @@ if (RequireCUDA)
             set(CMAKE_CUDA_ARCHITECTURES all-major)
         endif()
 
-        # Add required CUDA flags for RandLAPACK code
-        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
+        # No --expt-relaxed-constexpr: the tests compile RandLAPACK's CUDA headers with the flags a
+        # consumer of the installed package gets, so device code must not call constexpr host functions.
     else()
         message(STATUS "CUDA not found. Continuing without CUDA support.")
     endif()
@@ -39,9 +39,6 @@ endif()
 # Add general CMake module paths (needed regardless of CUDA)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMake")
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR})
-
-# Include compiler flags (needed for both CUDA and non-CUDA builds)
-include(compiler_flags)
 
 # Configure the build
 enable_testing()
@@ -61,7 +58,7 @@ set(RandLAPACK_lapackpp_DIR "${lapackpp_DIR}" CACHE INTERNAL "Location of lapack
 # copy is the only RandBLAS configuration RandLAPACK is developed and tested
 # against. Do not point RandLAPACK at a RandBLAS working copy, and do not
 # develop RandBLAS inside the submodule checkout; clone RandBLAS separately
-# for that (see INSTALL.md, section "RandBLAS is a pinned submodule").
+# for that (see docs/DEPENDENCIES.md, section "RandBLAS is a pinned submodule").
 #
 # RandLAPACK_EXTERNAL_RandBLAS exists for package maintainers only (Spack,
 # conda-forge, ...), whose recipes build RandBLAS as its own package. The
@@ -73,7 +70,7 @@ option(RandLAPACK_EXTERNAL_RandBLAS
 # The submodule pin, recorded as a variable so configure-time checks also work
 # in tarball builds (no .git directory). Update alongside every submodule
 # bump; with a git checkout present, the cross-check below enforces that.
-set(RandLAPACK_RandBLAS_PIN "570d4594468ecfd9aec87833f8fdeaec853a73e1")
+set(RandLAPACK_RandBLAS_PIN "c84baef0888599c5167e04a0b04cf721e66914a4")
 
 find_package(Git QUIET)
 if (Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
@@ -114,7 +111,7 @@ if (RandLAPACK_EXTERNAL_RandBLAS)
             "pin). Version skew between the two is not supported. Build the "
             "external RandBLAS from exactly the pinned commit, or drop "
             "RandLAPACK_EXTERNAL_RandBLAS to use the submodule. This option "
-            "is intended for package maintainers; see INSTALL.md, section "
+            "is intended for package maintainers; see docs/DEPENDENCIES.md, section "
             "\"RandBLAS is a pinned submodule\".")
     endif()
     message(STATUS "RandBLAS: external install at ${RandBLAS_DIR} (commit ${RandBLAS_COMMIT_HASH}, matches the submodule pin)")

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(benchmark)
+project(benchmark LANGUAGES CXX)
 
 # Benchmark is a standalone project, needs its own C++ standard
 set(CMAKE_CXX_STANDARD 20)
@@ -45,21 +45,26 @@ endif()
 set(HAVE_OpenMP ${tmp} CACHE BOOL "Set if we have a working OpenMP")
 message(STATUS "Checking for OpenMP ... ${HAVE_OpenMP}")
 
+message(STATUS "Checking for RandLAPACK ... ")
+find_package(RandLAPACK REQUIRED)
+message(STATUS "Done checking for RandLAPACK.")
+
+# The GPU benchmarks need a CUDA toolkit and a RandLAPACK whose BLAS++ and LAPACK++ were built with CUDA:
+# RandLAPACK's GPU code is header-only and runs on their device queues. Their package configs, loaded by
+# find_package(RandLAPACK), set blaspp_use_cuda and lapackpp_use_cuda.
 message(STATUS "Checking for CUDA ... ")
 find_package(CUDAToolkit QUIET)
 set(tmp FALSE)
-if (CUDAToolkit_FOUND)
+if (CUDAToolkit_FOUND AND blaspp_use_cuda AND lapackpp_use_cuda)
     set(tmp TRUE)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+elseif (CUDAToolkit_FOUND)
+    message(STATUS "A CUDA toolkit is installed, but RandLAPACK's BLAS++ or LAPACK++ was built without CUDA")
 endif()
 set(HAVE_CUDA ${tmp} CACHE BOOL "Set if we have a working CUDA")
 message(STATUS "Checking for CUDA ... ${HAVE_CUDA}")
-
-message(STATUS "Checking for RandLAPACK ... ")
-find_package(RandLAPACK REQUIRED)
-message(STATUS "Done checking for RandLAPACK.")
 
 function(add_benchmark)
     set(OPTS)
@@ -68,8 +73,8 @@ function(add_benchmark)
     cmake_parse_arguments(PARSE_ARGV 0 TGT "${OPTS}" "${NVPO}" "${MVO}")
     add_executable(${TGT_NAME} ${TGT_CXX_SOURCES})
     target_compile_options(${TGT_NAME} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-g>)
-    # Include directories come from target_link_libraries, plus the extras loader path
-    # added below for the ABRIK drivers.
+    # Include directories come from target_link_libraries, plus two paths added below:
+    # the extras loader path for the ABRIK drivers and the benchmark root for rl_bench_utils.hh.
     target_link_libraries(${TGT_NAME} ${TGT_LINK_LIBS})
     # On Windows the RandLAPACK package config provides DLL staging so the
     # benchmark runs without PATH preparation.
@@ -95,9 +100,11 @@ endfunction()
 include(FetchContent)
 FetchContent_Declare(
         eigen_lib
-        GIT_REPOSITORY https://gitlab.com/libeigen/eigen
-        GIT_TAG master
-        GIT_SHALLOW TRUE
+        # Pinned to Eigen master commit e2ca51a (2026-10-22). To bump: change the hash in the URL
+        # and URL_HASH (sha256sum of the downloaded archive). Needs SparseLU::toSparse().
+        URL https://gitlab.com/libeigen/eigen/-/archive/e2ca51a02b84a6f6f106039e0ebb15d479eff9b6/eigen-e2ca51a02b84a6f6f106039e0ebb15d479eff9b6.tar.gz
+        URL_HASH SHA256=aef6282955cfa57f298d8a65c3ea1c4ab2b11d4ef990bb458798b1daa7217128
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(eigen_lib)
 # Exporting Eigen target.
@@ -109,9 +116,11 @@ install(EXPORT Eigen3Targets NAMESPACE Eigen3:: DESTINATION ${CMAKE_INSTALL_LIBD
 # rules that conflict with FetchContent'd Eigen.
 FetchContent_Declare(
         spectra_lib
-        GIT_REPOSITORY https://github.com/yixuan/spectra/
-        GIT_TAG master
-        GIT_SHALLOW TRUE
+        # Pinned to Spectra commit db1d5cc (master head, 2026-10). To bump: change the
+        # hash in the URL and URL_HASH (sha256sum of the downloaded archive).
+        URL https://github.com/yixuan/spectra/archive/db1d5cc3279752ca7ea3e33da44ba2a85e4e4a95.tar.gz
+        URL_HASH SHA256=607c812d6eaef0ed5c54959189f1e4e5f21b3ea82b81306e47aa5022a86c0725
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         SOURCE_SUBDIR _disable_
 )
 FetchContent_MakeAvailable(spectra_lib)
@@ -123,9 +132,11 @@ target_link_libraries(Spectra INTERFACE Eigen3::Eigen)
 include(FetchContent)
 FetchContent_Declare(
     fast_matrix_market
-    GIT_REPOSITORY https://github.com/alugowski/fast_matrix_market
-    GIT_TAG main
-    GIT_SHALLOW TRUE
+    # Pinned to fast_matrix_market commit b6172c9 (2026-10). To bump: change the hash
+    # in the URL and URL_HASH (sha256sum of the downloaded archive).
+    URL https://github.com/alugowski/fast_matrix_market/archive/b6172c96ef73d16b2c10917373bacec1a7583a31.tar.gz
+    URL_HASH SHA256=02dff7b419d94378bd93cec3a05cf6184f073d5a6d47c75495c71cc0987ebb31
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(
     fast_matrix_market
@@ -133,6 +144,8 @@ FetchContent_MakeAvailable(
 
 # The ABRIK drivers include the extras matrix loader by bare name.
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../extras/misc)
+# The drivers include the shared rl_bench_utils.hh, at this directory's root, by bare name.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 set(
     Benchmark_libs
@@ -185,14 +198,23 @@ set(
     Eigen3::Eigen
     fast_matrix_market
 )
-add_benchmark(NAME CQRRT_linop_composite_applications CXX_SOURCES bench_CQRRT_linops/CQRRT_linop_composite_applications.cc LINK_LIBS ${Benchmark_libs_matrix_io})
-add_benchmark(NAME CQRRT_linop_basic                  CXX_SOURCES bench_CQRRT_linops/CQRRT_linop_basic.cc                  LINK_LIBS ${Benchmark_libs_matrix_io})
+add_benchmark(NAME CQRRTO_linop_basic        CXX_SOURCES bench_CQRRTO_linops/CQRRTO_linop_basic.cc        LINK_LIBS ${Benchmark_libs_matrix_io})
+add_benchmark(NAME CQRRTO_linop_applications CXX_SOURCES bench_CQRRTO_linops/CQRRTO_linop_applications.cc LINK_LIBS ${Benchmark_libs_matrix_io})
+
+# Toeplitz least squares. ToeplitzLinOp calls MKL's FFT directly; RandBLAS with MKL support
+# exports MKL's include directory, so the target needs nothing more.
+if (RandBLAS_HAS_MKL)
+    add_benchmark(NAME toeplitz_ls_benchmark CXX_SOURCES bench_toeplitz_ls/toeplitz_ls_benchmark.cc LINK_LIBS ${Benchmark_libs})
+else()
+    message(STATUS "RandBLAS has no MKL support; skipping toeplitz_ls_benchmark")
+endif()
 
 # ABRIK benchmarks
 add_benchmark(NAME ABRIK_runtime_breakdown        CXX_SOURCES bench_ABRIK/ABRIK_runtime_breakdown.cc        LINK_LIBS ${Benchmark_libs_matrix_io})
 add_benchmark(NAME ABRIK_speed_comparisons        CXX_SOURCES bench_ABRIK/ABRIK_speed_comparisons.cc        LINK_LIBS ${Benchmark_libs_external})
 add_benchmark(NAME ABRIK_accuracy_analysis        CXX_SOURCES bench_ABRIK/ABRIK_accuracy_analysis.cc        LINK_LIBS ${Benchmark_libs_matrix_io})
 add_benchmark(NAME ABRIK_adaptive_hard            CXX_SOURCES bench_ABRIK/ABRIK_adaptive_hard.cc            LINK_LIBS ${Benchmark_libs_matrix_io})
+add_benchmark(NAME ABRIK_orth_pilot               CXX_SOURCES bench_ABRIK/ABRIK_orth_pilot.cc               LINK_LIBS ${Benchmark_libs})
 
 # GPU benchmarks (if CUDA is available)
 if (HAVE_CUDA)
@@ -204,6 +226,13 @@ if (HAVE_CUDA)
         CU_SOURCES bench_BQRRP/BQRRP_GPU_benchmark.cu
         LINK_LIBS ${Benchmark_libs} CUDA::cusolver
     )
+
+    # CQRRPT GPU benchmark: luqr and bqrrp against CPU CQRRPT, pageable and pinned A, double and float
+    add_benchmark_gpu(
+        NAME CQRRPT_GPU_benchmark
+        CU_SOURCES bench_CQRRPT/CQRRPT_GPU_benchmark.cu
+        LINK_LIBS ${Benchmark_libs} CUDA::cusolver
+    )
 else()
-    message(STATUS "Skipping GPU benchmarks (CUDA not available)")
+    message(STATUS "Skipping GPU benchmarks (no CUDA toolkit, or RandLAPACK was built without CUDA)")
 endif()

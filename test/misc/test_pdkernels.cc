@@ -7,6 +7,7 @@
 #include <RandBLAS/testing/comparison.hh>
 
 #include <math.h>
+#include <algorithm>
 #include <gtest/gtest.h>
 
 using RandBLAS::RNGState;
@@ -46,11 +47,14 @@ class TestPDK_SquaredExponential : public ::testing::Test {
                 K_entrywise[i + j*n] = RandLAPACK::squared_exp_kernel(d, xi, xj, bandwidth);
             }
         }
-        T atol = 3 * d * std::numeric_limits<T>::epsilon() * (1.0 + std::pow(bandwidth, -2));
-        RandBLAS::testing::matrices_approx_equal(
+        // ||x_i||^2 + ||x_j||^2 - 2<x_i, x_j> cancels, so the block kernel's error is about
+        // (d + 2) eps max ||x_i||^2 / bandwidth^2; d alone underestimates max ||x_i||^2.
+        T max_sq_norm = *std::max_element(squared_norms.begin(), squared_norms.end());
+        T atol = (d + 2) * std::numeric_limits<T>::epsilon() * (1.0 + max_sq_norm / (bandwidth * bandwidth));
+        EXPECT_EQ(RandBLAS::testing::matrices_approx_equal(
             blas::Layout::ColMajor, blas::Op::NoTrans, n, n, K_blockimpl.data(), n,
             K_entrywise.data(), n, __RANDBLAS_PRETTY_FUNCTION__, __FILE__, __LINE__, atol, atol
-        );
+        ), "");
         return;
     }
 
@@ -76,10 +80,10 @@ class TestPDK_SquaredExponential : public ::testing::Test {
             d, n, _X, squarednorms.data(), n, n, K.data(), 0, 0, bandwidth
         );
         vector<T> expected(n*n, 1.0);
-        RandBLAS::testing::matrices_approx_equal(
+        EXPECT_EQ(RandBLAS::testing::matrices_approx_equal(
             blas::Layout::ColMajor, blas::Op::NoTrans, n, n, K.data(), n,
             expected.data(), n, __RANDBLAS_PRETTY_FUNCTION__, __FILE__, __LINE__
-        );
+        ), "");
         return;
     }
 
@@ -112,10 +116,10 @@ class TestPDK_SquaredExponential : public ::testing::Test {
             }
         }
         T atol = 50 * std::numeric_limits<T>::epsilon();
-        RandBLAS::testing::matrices_approx_equal(
+        EXPECT_EQ(RandBLAS::testing::matrices_approx_equal(
             blas::Layout::ColMajor, blas::Op::NoTrans, n, n, K.data(), n,
             expect.data(), n,  __RANDBLAS_PRETTY_FUNCTION__, __FILE__, __LINE__, atol, atol
-        );
+        ), "");
         return;
     }
 
@@ -194,10 +198,10 @@ class TestPDK_RBFKernelMatrix : public ::testing::Test {
         K(blas::Layout::ColMajor, m, alpha, eye.data(), m, 0.0, K_out_actual1.data(), m);
 
         T atol = d * std::numeric_limits<T>::epsilon() * (1.0 + std::pow(bandwidth, -2));
-        RandBLAS::testing::matrices_approx_equal(
+        EXPECT_EQ(RandBLAS::testing::matrices_approx_equal(
             blas::Layout::ColMajor, blas::Op::NoTrans, m, m, K_out_actual1.data(), m, 
             K_out_expect.data(), m, __RANDBLAS_PRETTY_FUNCTION__, __FILE__, __LINE__, atol, atol
-        );
+        ), "");
         
         // Expected output when (alpha, beta) = (0.25, 0.3)
         T beta = 0.3;
@@ -206,10 +210,10 @@ class TestPDK_RBFKernelMatrix : public ::testing::Test {
         vector<T> K_out_actual2(m * m, 1.0);
         K(blas::Layout::ColMajor, m, alpha, eye.data(), m, beta, K_out_actual2.data(), m);
 
-        RandBLAS::testing::matrices_approx_equal(
+        EXPECT_EQ(RandBLAS::testing::matrices_approx_equal(
             blas::Layout::ColMajor, blas::Op::NoTrans, m, m, K_out_actual2.data(), m, 
             K_out_expect.data(), m, __RANDBLAS_PRETTY_FUNCTION__, __FILE__, __LINE__, atol, atol
-        );
+        ), "");
         return;
     }
 
@@ -267,4 +271,38 @@ TEST_F(TestPDK_RBFKernelMatrix, reg_apply_to_eye_m257_d5) {
         run(bandwidth, 1.0,      257, 5, i);
         run(bandwidth, 7.654321, 257, 5, i);
     }
+}
+
+TEST(TestStandardizeDataset, rows_end_with_zero_mean_and_unit_sample_deviation) {
+    // Four data points (columns) in three dimensions (rows), with distinct means and spreads per row.
+    constexpr int64_t rows = 3, cols = 4;
+    std::vector<double> X = {1, 10, -5,   3, 20, -5,   5, 30, -1,   7, 40, -1};
+    std::vector<double> mu(rows), sigma(rows);
+    RandLAPACK::standardize_dataset(rows, cols, X.data(), mu.data(), sigma.data());
+    const double expected_mu[] = {4, 25, -3};
+    const double expected_sigma[] = {std::sqrt(20.0 / 3), std::sqrt(500.0 / 3), std::sqrt(16.0 / 3)};
+    for (int64_t i = 0; i < rows; ++i) {
+        EXPECT_NEAR(mu[i], expected_mu[i], 1e-12);
+        EXPECT_NEAR(sigma[i], expected_sigma[i], 1e-12);
+        double mean = 0, sum_sq = 0;
+        for (int64_t j = 0; j < cols; ++j)
+            mean += X[i + rows * j] / cols;
+        for (int64_t j = 0; j < cols; ++j)
+            sum_sq += (X[i + rows * j] - mean) * (X[i + rows * j] - mean);
+        EXPECT_NEAR(mean, 0.0, 1e-12);
+        EXPECT_NEAR(std::sqrt(sum_sq / (cols - 1)), 1.0, 1e-12);
+    }
+}
+
+TEST(TestStandardizeDataset, applies_the_callers_mu_and_sigma) {
+    constexpr int64_t rows = 2, cols = 3;
+    std::vector<double> X = {1, 4,   2, 6,   3, 8};
+    std::vector<double> mu = {1, 2}, sigma = {2, 4};
+    RandLAPACK::standardize_dataset(rows, cols, X.data(), mu.data(), sigma.data(), true);
+    const double expected[] = {0, 0.5,   0.5, 1,   1, 1.5};
+    for (int64_t i = 0; i < rows * cols; ++i)
+        EXPECT_DOUBLE_EQ(X[i], expected[i]);
+    // The caller's statistics are left as given.
+    EXPECT_EQ(mu[0], 1); EXPECT_EQ(mu[1], 2);
+    EXPECT_EQ(sigma[0], 2); EXPECT_EQ(sigma[1], 4);
 }

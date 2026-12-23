@@ -250,30 +250,38 @@ class TestBK : public ::testing::Test
             ASSERT_EQ(one.X_ev[i], two.X_ev[i]) << "X_ev differs at " << i;
         for (int64_t i = 0; i < n * one.end_cols; ++i)
             ASSERT_EQ(one.Y_od[i], two.Y_od[i]) << "Y_od differs at " << i;
+        const double* band_one = one.final_iter_is_odd ? one.R : one.S;
+        const double* band_two = two.final_iter_is_odd ? two.R : two.S;
+        const int64_t ldb = one.final_iter_is_odd ? n : (n + k);
+        for (int64_t j = 0; j < one.end_cols; ++j)
+            for (int64_t i = 0; i < one.end_rows; ++i)
+                ASSERT_EQ(band_one[i + j * ldb], band_two[i + j * ldb])
+                    << "band differs at (" << i << ", " << j << ")";
     }
 
 };
 
 
-TEST_F(TestBK, BK_norm_convergence_at_iteration_budget_is_terminal) {
+TEST_F(TestBK, BK_rank_deficiency_at_iteration_budget_is_terminal) {
     const int64_t m = 8, n = 6, k = 2;
     std::vector<double> A(m * n, 0.0);
     A[0] = 4.0;
     A[1 + m] = 2.0;
 
-    // The first odd step captures this rank-two matrix. A loose norm tolerance
-    // makes that terminal decision independent of rounding in the factorization.
-    for (int budget : {1, 3}) {
+    // The first right block spans the row space. With refilling off, the next
+    // block is dead. This takes precedence even when it coincides with the budget.
+    for (int budget : {2, 3}) {
         SCOPED_TRACE(budget);
         auto state = RandBLAS::RNGState();
         BKOut<double> out;
         RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, 0.25);
+        bk.refill_dead_columns = false;
         bk.max_krylov_iters = budget;
         ASSERT_EQ(bk.call(m, n, A.data(), m, k, out.X_ev, out.Y_od, out.R, out.S,
                           out.end_rows, out.end_cols, out.final_iter_is_odd, state), 0);
-        EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::norm_converged);
-        EXPECT_EQ(bk.num_krylov_iters, 1);
-        EXPECT_TRUE(out.final_iter_is_odd);
+        EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::rank_deficient);
+        EXPECT_EQ(bk.num_krylov_iters, 2);
+        EXPECT_FALSE(out.final_iter_is_odd);
         EXPECT_EQ(out.end_rows, k);
         EXPECT_EQ(out.end_cols, k);
         check_band_identity<double>(m, n, k, A.data(), out, 1e-12);
@@ -281,19 +289,7 @@ TEST_F(TestBK, BK_norm_convergence_at_iteration_budget_is_terminal) {
 }
 
 
-// Does the band actually equal X' A Y, at the point where norm_converged now stops?
-//
-// Phase 0.2 restored norm_converged (rl_bk.hh:716 was measuring the wrong triangle) and
-// fixed a latent miscount in that exit. With both fixed, five ABRIK tests stop one
-// iteration earlier -- at correctly detected full saturation -- and their residuals move
-// from ~1e-13 to ~1e-8. Two explanations were open: the basis has lost orthogonality across
-// a wide block Krylov run (a numerical fact, in which case the old tolerances were only
-// achievable because the criterion was dead), or the R extraction path is itself wrong (a
-// bug). This test discriminates: if the band reconstructs but the basis is not orthonormal,
-// it is the former.
-// Exactly the ABRIK_basic configuration (m=400, n=200, b_sz=10, budget 40), which is the
-// one that regressed from 7.8e-13 to 2.7e-08. Reproduced at BK level so the band, the two
-// bases and the termination state are all directly visible.
+// Check the bases and projected matrix for the same input as ABRIK_basic.
 TEST_F(TestBK, BK_band_equals_XtAY_abrik_basic_config) {
     int64_t m = 400;
     int64_t n = 200;
@@ -329,14 +325,13 @@ TEST_F(TestBK, BK_band_equals_XtAY_abrik_basic_config) {
 
     check_band_identity<double>(m, n, k, A, out, 1e-10);
 
-    // BK's output is exact here (band identity 7e-16, both bases orthonormal). If ABRIK's
-    // residual is nonetheless ~1e-8, the loss is downstream. Reproduce ABRIK's own
-    // reconstruction (rl_abrik.hh:340-353) on this band and measure it directly, which
-    // localizes the error to either this arithmetic or something else in the driver.
+    // Reconstruct the triplets from the same band the driver uses.
     {
         const int64_t er = out.end_rows, ec = out.end_cols;
         double* band_cpy = new double[er * ec]();
-        lapack::lacpy(MatrixType::General, er, ec, out.R, n, band_cpy, er);
+        const double* band = out.final_iter_is_odd ? out.R : out.S;
+        const int64_t ldb = out.final_iter_is_odd ? n : n + k;
+        lapack::lacpy(MatrixType::General, er, ec, band, ldb, band_cpy, er);
 
         double* Sigma  = new double[std::min(er, ec)]();
         double* U_hat  = new double[er * ec]();
@@ -370,13 +365,8 @@ TEST_F(TestBK, BK_band_equals_XtAY_abrik_basic_config) {
 // Liveness. BK must terminate, and stay inside its buffers, with max_krylov_iters left at
 // its default.
 //
-// That default is INT_MAX (rl_bk.hh:67), and EVERY pre-existing test overrides it, so the
-// default path had no coverage at all. In that mode `iter >= max_iters` never fires, which
-// leaves exactly two exits. One of them, norm_converged, was broken until Phase 0.2. So
-// rank_deficient was carrying termination single-handedly -- and that is the exit the
-// rank-deficiency work exists to change. A relative threshold tau*||A|| is identically zero
-// for a zero matrix, so the natural fix would hang on one; these tests are what stops that
-// reaching main.
+// With the default budget of INT_MAX, rank deficiency or saturation must stop BK.
+// In particular the rank test has to handle a zero threshold on the zero matrix.
 //
 // The band-bounds assertions matter for a reason a sanitizer cannot help with: past
 // saturation the band writes land in the NEXT allocated column rather than off the end of
@@ -510,56 +500,11 @@ TEST_F(TestBK, BK_is_bitwise_deterministic_for_a_fixed_seed) {
 // call(p) must equal call(p1) followed by resume(p), bitwise, on the geqrf path.
 TEST_F(TestBK, BK_resume_equals_single_shot) {
     int64_t m = 120, n = 60, k = 10;
-    double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
-    const int p1 = 4, p = 8;
-
-    double* A = new double[m * n]();
-    {
-        auto gs = RandBLAS::RNGState();
-        RandLAPACK::gen::mat_gen_info<double> mi(m, n, RandLAPACK::gen::gaussian);
-        RandLAPACK::gen::mat_gen(mi, A, gs);
-    }
-    RandLAPACK::linops::DenseLinOp<double> A_op(m, n, A, m, Layout::ColMajor);
-
-    // Single shot to p.
-    BKOut<double> one;
-    {
-        auto state = RandBLAS::RNGState();
-        RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, tol);
-        bk.max_krylov_iters = p;
-        ASSERT_EQ(bk.call(A_op, k, one.X_ev, one.Y_od, one.R, one.S,
-                          one.end_rows, one.end_cols, one.final_iter_is_odd, state), 0);
-    }
-
-    // p1, then resume to p.
-    BKOut<double> two;
-    {
-        auto state = RandBLAS::RNGState();
-        RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, tol);
-        bk.max_krylov_iters = p1;
-        ASSERT_EQ(bk.call(A_op, k, two.X_ev, two.Y_od, two.R, two.S,
-                          two.end_rows, two.end_cols, two.final_iter_is_odd, state), 0);
-        ASSERT_EQ(bk.termination_reason, RandLAPACK::BKTermination::max_iters_reached)
-            << "resume is only defined after max_iters_reached; the premise of this test";
-        bk.max_krylov_iters = p;
-        ASSERT_EQ(bk.resume(A_op, k, two.X_ev, two.Y_od, two.R, two.S,
-                            two.end_rows, two.end_cols, two.final_iter_is_odd, state), 0);
-    }
-
-    printf("RESUME single(%d): rows=%ld cols=%ld | %d then resume(%d): rows=%ld cols=%ld\n",
-           p, (long)one.end_rows, (long)one.end_cols,
-           p1, p, (long)two.end_rows, (long)two.end_cols);
-    fflush(stdout);
-
-    ASSERT_EQ(one.end_rows, two.end_rows);
-    ASSERT_EQ(one.end_cols, two.end_cols);
-    ASSERT_EQ(one.final_iter_is_odd, two.final_iter_is_odd);
-    for (int64_t i = 0; i < m * one.end_rows; ++i)
-        ASSERT_EQ(one.X_ev[i], two.X_ev[i]) << "X_ev differs at " << i;
-    for (int64_t i = 0; i < n * one.end_cols; ++i)
-        ASSERT_EQ(one.Y_od[i], two.Y_od[i]) << "Y_od differs at " << i;
-
-    delete[] A;
+    std::vector<double> A(m * n);
+    auto gs = RandBLAS::RNGState();
+    RandLAPACK::gen::mat_gen_info<double> mi(m, n, RandLAPACK::gen::gaussian);
+    RandLAPACK::gen::mat_gen(mi, A.data(), gs);
+    check_resume_equals_single_shot(m, n, k, 4, 8, A.data(), false);
 }
 
 // The even/S path, for contrast: a budget that ends on an even iteration.
@@ -596,8 +541,7 @@ TEST_F(TestBK, BK_band_equals_XtAY_even_final_iteration) {
 }
 
 // Stop at the narrowed even block to exercise S with leading dimension n + k
-// and non-square geometry. A longer run can stop through either norm convergence
-// or a zero-width rank probe, depending on roundoff in the BLAS/LAPACK backend.
+// and non-square geometry.
 TEST_F(TestBK, BK_even_terminal_band_identity_cqrrt) {
     int64_t m = 200, n = 200, k = 10, r = 25;
     double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
@@ -623,9 +567,44 @@ TEST_F(TestBK, BK_even_terminal_band_identity_cqrrt) {
     EXPECT_GE(bk.narrowed_blocks, (int64_t) 1) << "continuation must actually have fired";
     EXPECT_EQ(out.end_rows, (int64_t) 25);
     EXPECT_EQ(out.end_cols, (int64_t) 20);
+    double oX = orth_err<double>(out.X_ev, m, out.end_rows) * std::sqrt((double)out.end_rows);
+    double oY = orth_err<double>(out.Y_od, n, out.end_cols) * std::sqrt((double)out.end_cols);
+    printf("CQRRT-RANK25 ||X'X-I||_F=%.3e ||Y'Y-I||_F=%.3e\n", oX, oY);
+    fflush(stdout);
+    EXPECT_LT(oX, 1e-12) << "CQRRT bases sit near 1e-14 on MKL";
+    EXPECT_LT(oY, 1e-12);
 
     check_band_identity<double>(m, n, k, A, out, 1e-10);
     delete[] A;
+}
+
+/// Exact rank 11 at block size 10 under CQRRT: the left block of iteration 2 keeps one column,
+/// so the second projection refactors a single column with CQRRT. Its sketch then has
+/// d = floor(1.25 * 1) = 1 row, fewer than the default two nonzeros per column.
+TEST_F(TestBK, BK_cqrrt_refactors_a_single_kept_column) {
+    const int64_t m = 200, n = 200, k = 10, r = 11;
+    double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
+    std::vector<double> A(m * n, 0.0);
+    build_from_spectrum(m, n, decaying_spectrum(r), A.data());
+    auto state = RandBLAS::RNGState();
+
+    BKOut<double> out;
+    RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, tol);
+    bk.qr_exp = RandLAPACK::BKSubroutines::QR_explicit::cqrrt;
+    bk.max_krylov_iters = 40;
+    ASSERT_EQ(bk.call(m, n, A.data(), m, k, out.X_ev, out.Y_od, out.R, out.S,
+                      out.end_rows, out.end_cols, out.final_iter_is_odd, state), 0);
+    double oX = orth_err<double>(out.X_ev, m, out.end_rows) * std::sqrt((double)out.end_rows);
+    double oY = orth_err<double>(out.Y_od, n, out.end_cols) * std::sqrt((double)out.end_cols);
+    printf("CQRRT-RANK11 iters=%d reason=%d end_rows=%ld end_cols=%ld ||X'X-I||_F=%.3e ||Y'Y-I||_F=%.3e\n",
+           bk.num_krylov_iters, (int)bk.termination_reason, (long)out.end_rows, (long)out.end_cols, oX, oY);
+    fflush(stdout);
+    EXPECT_GE(bk.narrowed_blocks, (int64_t) 1);
+    EXPECT_EQ(out.end_rows, (int64_t) 11);
+    EXPECT_EQ(out.end_cols, (int64_t) 11);
+    EXPECT_LT(oX, 1e-12) << "CQRRT bases sit near 1e-14 on MKL";
+    EXPECT_LT(oY, 1e-12);
+    check_band_identity<double>(m, n, k, A.data(), out, 1e-10);
 }
 
 TEST_F(TestBK, BK_diagnose_exact_rank_25) {
@@ -654,59 +633,67 @@ TEST_F(TestBK, BK_diagnose_exact_rank_25) {
 
 
 
-/// Rank 39 at block size 10 is the one rank in 20..40 that does not certify r of r under the
-/// DEFAULT tau, and this test records why: it is threshold sensitivity in tau, not the
-/// stranding mechanism that prune-and-narrow fixes.
-///
-/// With tau defaulting to n*eps (4.44e-14 at n = 200), the tenth column of the iteration-6
-/// block carries a reorthogonalisation residual just above tau*||A||, so the block is
-/// accepted at full width and the left basis reaches 40 columns for a rank-39 matrix. The
-/// run then exits through norm_converged on an ODD terminal with end_rows = 40 > end_cols =
-/// 39, and the single junk left column prevents any triplet from certifying.
-///
-/// Raising tau to 1e-12 makes it behave exactly like ranks 37, 38 and 40: the block narrows,
-/// the run continues, and it stops at iteration 8 with end_rows = end_cols = 39.
-///
-/// This is NOT a regression from continuation: rank 39 measured claimed 39 / certified 0
-/// before continuation as well. The default tau is deliberately left alone, because the
-/// ill-conditioned regime (kappa 1e10, 155 of 200 certified) depends on tau being small
-/// enough not to discard genuine trailing directions. That trade-off is exactly what the
-/// user-facing tau knob exists for.
-TEST_F(TestBK, BK_rank_39_is_a_tau_sensitivity_not_a_shortfall) {
+/// Kept columns that carry no new direction. Rank 39 at block size 10: at the default tau
+/// (n*eps) the tenth left column of iteration 6 is rounding noise whose factor entry lands just
+/// above tau*||A||_F, so the rank test may keep it, and at tau = 1e-30 the noise columns from
+/// iteration 6 on are kept on both sides (the budget of 9 stops the run well before the bases
+/// fill up). The QR divides such a column by a tiny diagonal entry, magnifying the first
+/// projection's leftover along the basis; the second projection after the QR must remove it,
+/// so both bases stay orthonormal and the band equals X' A Y. At tau = 1e-12 the column is
+/// rejected and the run ends at 39 by 39. The default tau stays at n*eps because larger values
+/// discard genuine trailing directions of ill-conditioned inputs (the kappa 1e10 regime).
+TEST_F(TestBK, BK_rank_39_kept_columns_without_new_direction_stay_orthogonal) {
     int64_t m = 200, n = 200, k = 10, r = 39;
     double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.85);
 
-    auto run = [&](double tau_val, int64_t &er, int64_t &ec, int &reason, int64_t &narrowed) {
+    auto run = [&](double tau_val, int budget, std::vector<double> &A, BKOut<double> &out,
+                   int64_t &narrowed) {
         auto state = RandBLAS::RNGState();
-        std::vector<double> s(r);
-        for (int i = 0; i < r; ++i) s[i] = std::pow(10.0, -3.0 * i / (r - 1));
+        std::vector<double> s = decaying_spectrum(r);
         std::vector<double> S(r * r, 0.0);
         RandLAPACK::util::diag(r, r, s.data(), r, S.data());
-        double* A = new double[m * n]();
-        RandLAPACK::gen::gen_singvec<double>(m, n, A, r, S.data(), state);
-        BKOut<double> out;
+        A.assign(m * n, 0.0);
+        RandLAPACK::gen::gen_singvec<double>(m, n, A.data(), r, S.data(), state);
         RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, tol);
-        bk.max_krylov_iters = 40;
+        bk.max_krylov_iters = budget;
         bk.tau = tau_val;
-        ASSERT_EQ(bk.call(m, n, A, m, k, out.X_ev, out.Y_od, out.R, out.S,
+        ASSERT_EQ(bk.call(m, n, A.data(), m, k, out.X_ev, out.Y_od, out.R, out.S,
                           out.end_rows, out.end_cols, out.final_iter_is_odd, state), 0);
-        er = out.end_rows; ec = out.end_cols;
-        reason = (int) bk.termination_reason; narrowed = bk.narrowed_blocks;
-        delete[] A;
+        narrowed = bk.narrowed_blocks;
     };
 
-    int64_t er = 0, ec = 0, narrowed = 0; int reason = 0;
+    for (double tau_val : {0.0, 1e-30}) {
+        SCOPED_TRACE(tau_val == 0.0 ? "default tau" : "tau = 1e-30");
+        std::vector<double> A;
+        BKOut<double> out;
+        int64_t narrowed = 0;
+        run(tau_val, tau_val == 0.0 ? 40 : 9, A, out, narrowed);
+        if (HasFatalFailure()) return;
+        double oX = orth_err<double>(out.X_ev, m, out.end_rows) * std::sqrt((double)out.end_rows);
+        double oY = orth_err<double>(out.Y_od, n, out.end_cols) * std::sqrt((double)out.end_cols);
+        printf("RANK39 tau=%.0e end_rows=%ld end_cols=%ld ||X'X-I||_F=%.3e ||Y'Y-I||_F=%.3e\n",
+               tau_val, (long)out.end_rows, (long)out.end_cols, oX, oY);
+        fflush(stdout);
+        EXPECT_GE(out.end_rows, (int64_t) 39);
+        if (tau_val > 0)
+            EXPECT_GT(out.end_cols, (int64_t) 39) << "tau = 1e-30 must keep noise columns on the right too";
+        EXPECT_LT(oX, 1e-13) << "a kept column without new direction is not orthogonal to the basis";
+        EXPECT_LT(oY, 1e-13);
+        check_band_identity<double>(m, n, k, A.data(), out, 1e-10);
+        if (HasFatalFailure()) return;
+    }
 
-    // Default tau: over-accepts the left basis by one column.
-    run(0.0, er, ec, reason, narrowed);
-    EXPECT_EQ(er, (int64_t) 40) << "default tau accepts a junk 40th left column";
-    EXPECT_EQ(ec, (int64_t) 39);
-
-    // A slightly larger tau rejects it and the run completes symmetrically.
-    run(1e-12, er, ec, reason, narrowed);
-    EXPECT_EQ(er, (int64_t) 39);
-    EXPECT_EQ(ec, (int64_t) 39);
-    EXPECT_GE(narrowed, (int64_t) 1) << "continuation must have fired";
+    {
+        SCOPED_TRACE("tau = 1e-12");
+        std::vector<double> A;
+        BKOut<double> out;
+        int64_t narrowed = 0;
+        run(1e-12, 40, A, out, narrowed);
+        if (HasFatalFailure()) return;
+        EXPECT_EQ(out.end_rows, (int64_t) 39);
+        EXPECT_EQ(out.end_cols, (int64_t) 39);
+        EXPECT_GE(narrowed, (int64_t) 1) << "continuation must have fired";
+    }
 }
 
 /// Resume ACROSS a narrowing. This is the guard for the persisted resume state, and it is the
@@ -721,7 +708,7 @@ TEST_F(TestBK, BK_rank_39_is_a_tau_sensitivity_not_a_shortfall) {
 /// with the old arithmetic the two legs would diverge from the first post-checkpoint block.
 ///
 /// Exact rank 25 at block size 10 narrows the left block to 5 at iteration 4, so a checkpoint
-/// at 4 sits after the narrowing and before possible norm convergence at 5.
+/// at 4 sits just after the narrowing.
 /// The helper asserts that the checkpoint is both narrowed and resumable.
 TEST_F(TestBK, BK_resume_equals_single_shot_across_a_narrowing) {
     int64_t m = 200, n = 200, k = 10, r = 25;
@@ -876,13 +863,8 @@ TEST_F(TestBK, BK_identity_refills_to_saturation) {
 
     EXPECT_EQ(out.end_rows, (int64_t) 200);
     EXPECT_EQ(out.end_cols, (int64_t) 200);
-    // Whether norm_R clears sqrt(1 - tol^2)||A||_F at iteration 39 is decided by rounding.
-    const auto reason = bk.termination_reason;
-    EXPECT_TRUE(reason == RandLAPACK::BKTermination::saturated ||
-                reason == RandLAPACK::BKTermination::norm_converged)
-        << "termination_reason=" << (int)reason;
-    EXPECT_TRUE(bk.num_krylov_iters == 39 || bk.num_krylov_iters == 40)
-        << "num_krylov_iters=" << bk.num_krylov_iters;
+    EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::saturated);
+    EXPECT_EQ(bk.num_krylov_iters, 40);
 
     // orth_err divides by sqrt(cols); the bound here is on the unnormalized ||Q^T Q - I||_F.
     EXPECT_LT(orth_err<double>(out.X_ev, m, out.end_rows) * std::sqrt((double)out.end_rows), 1e-13);
@@ -945,21 +927,9 @@ TEST_F(TestBK, BK_refill_room_uses_min_of_m_and_n) {
     EXPECT_EQ(bk.num_krylov_iters, 4);
 }
 
-/// Exact rank 2 at k = 10, singular values 1 and 1e-10. The first Y block keeps 2 columns and
-/// refills 8, and at that point everything M has is captured. BK has two ways to stop from
-/// here, and rounding picks one:
-///   - the content test compares ||R||_F with ||M||_F; the two are equal in exact arithmetic,
-///     so whether the computed ||R||_F lands a hair above or below decides. Above: the run
-///     stops at iteration 1 (norm_converged) with the 8 refills never probed. This is what
-///     OpenBLAS and Accelerate do.
-///   - below: iteration 2 runs, the probe finds the 8 refill images dead, retracts them and
-///     stops (rank_deficient). This is what MKL does.
-/// Both exits report the same 10 by 2 result, which is what this test pins. The second pass
-/// forces the first exit with a loose tol. The second exit cannot be forced (no tol raises the
-/// content bar above ||M||_F, which ||R||_F already reaches), so the retract-on-dead-probe path
-/// is guaranteed on every BLAS only through the rank-25 leg of the resume test, where the probe
-/// runs before the content test can fire.
-TEST_F(TestBK, BK_exact_rank_two_reports_the_same_two_columns_on_either_exit) {
+/// The first right block keeps two columns and refills eight. The next product
+/// maps the refills to zero, so BK retracts them and reports two columns.
+TEST_F(TestBK, BK_exact_rank_two_retracts_dead_refills) {
     const int64_t m = 200, n = 200, k = 10;
     std::vector<double> A(m * n, 0.0);
     build_from_spectrum(m, n, {1.0, 1e-10}, A.data());
@@ -978,27 +948,15 @@ TEST_F(TestBK, BK_exact_rank_two_reports_the_same_two_columns_on_either_exit) {
                (long)out.end_rows, (long)out.end_cols, (int)out.final_iter_is_odd);
         fflush(stdout);
 
-        // Independent of the exit taken.
         EXPECT_EQ(bk.refilled_blocks, (int64_t) 1);
         EXPECT_EQ(bk.narrowed_blocks, (int64_t) 1) << "only the first Y block narrows";
         ASSERT_EQ(out.end_rows, (int64_t) 10);
-        ASSERT_EQ(out.end_cols, (int64_t) 2) << "the 8 refills are never reported, probed or not";
-
-        // The exit taken, and what each one implies.
-        ASSERT_TRUE(bk.num_krylov_iters == 1 || bk.num_krylov_iters == 2);
-        if (tol == 0.25)
-            EXPECT_EQ(bk.num_krylov_iters, 1) << "a loose tol must take the content exit at once";
-        if (bk.num_krylov_iters == 2) {
-            EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::rank_deficient);
-            EXPECT_TRUE(bk.refills_exhausted) << "the probe found the refill images dead";
-            EXPECT_EQ(bk.saved_pending_refills, (int64_t) 0);
-            EXPECT_FALSE(out.final_iter_is_odd);
-        } else {
-            EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::norm_converged);
-            EXPECT_FALSE(bk.refills_exhausted) << "no probe ran";
-            EXPECT_EQ(bk.saved_pending_refills, (int64_t) 8) << "the refills stay in the resume state";
-            EXPECT_TRUE(out.final_iter_is_odd);
-        }
+        ASSERT_EQ(out.end_cols, (int64_t) 2);
+        EXPECT_EQ(bk.num_krylov_iters, 2);
+        EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::rank_deficient);
+        EXPECT_TRUE(bk.refills_exhausted);
+        EXPECT_EQ(bk.saved_pending_refills, (int64_t) 0);
+        EXPECT_FALSE(out.final_iter_is_odd);
 
         // The reported band carries both singular values, the small one to absolute roundoff.
         const int64_t er = out.end_rows, ec = out.end_cols;
@@ -1042,11 +1000,7 @@ TEST_F(TestBK, BK_odd_budget_exit_does_not_report_pending_refills) {
     fflush(stdout);
 
     EXPECT_EQ(bk.num_krylov_iters, 1);
-    // The budget and the content test both end this run at iteration 1; which one fires first
-    // depends on rounding in ||R||_F against ||M||_F (see the rank-2 test above).
-    EXPECT_TRUE(bk.termination_reason == RandLAPACK::BKTermination::max_iters_reached ||
-                bk.termination_reason == RandLAPACK::BKTermination::norm_converged)
-        << "reason=" << (int)bk.termination_reason;
+    EXPECT_EQ(bk.termination_reason, RandLAPACK::BKTermination::max_iters_reached);
     EXPECT_TRUE(out.final_iter_is_odd);
     EXPECT_EQ(bk.refilled_blocks, (int64_t) 1);
     EXPECT_EQ(bk.saved_pending_refills, (int64_t) 8) << "the exit must be taken with refills pending";
@@ -1060,9 +1014,8 @@ TEST_F(TestBK, BK_odd_budget_exit_does_not_report_pending_refills) {
 /// X columns and refills 5, and iteration 5 probes them dead, which exhausts refilling.
 /// The identity: every even block is entirely old and refilled in full, so the even checkpoint
 /// at 4 holds k pending refills; they are never probed dead, so refilling stays on.
-/// Exact rank 2 (the matrix of BK_exact_rank_two_reports_the_same_two_columns_on_either_exit): the odd
-/// checkpoint at 1 holds the 8 Y-side refills, which iteration 2 probes dead and retracts. This
-/// leg runs only where iteration 1 ends on the budget rather than on the content test.
+/// Exact rank 2: the odd checkpoint at 1 holds the 8 Y-side refills, which
+/// iteration 2 probes and retracts.
 TEST_F(TestBK, BK_resume_equals_single_shot_across_a_refill) {
     {
         SCOPED_TRACE("rank 25");
@@ -1101,23 +1054,6 @@ TEST_F(TestBK, BK_resume_equals_single_shot_across_a_refill) {
         const int64_t m = 200, n = 200, k = 10;
         std::vector<double> A(m * n, 0.0);
         build_from_spectrum(m, n, {1.0, 1e-10}, A.data());
-        // Resume is defined only after max_iters_reached. On this matrix the content test can
-        // fire at iteration 1 instead, depending on the BLAS (see the rank-2 test above); then
-        // there is nothing to resume and this leg does not apply. The odd-parity exclusion of
-        // the pending refills is pinned by BK_odd_budget_exit_does_not_report_pending_refills.
-        {
-            auto state = RandBLAS::RNGState();
-            BKOut<double> probe;
-            RandLAPACK::BK<double, r123::Philox4x32> bk(false, false, std::pow(std::numeric_limits<double>::epsilon(), 0.85));
-            bk.max_krylov_iters = 1;
-            ASSERT_EQ(bk.call(m, n, A.data(), m, k, probe.X_ev, probe.Y_od, probe.R, probe.S,
-                              probe.end_rows, probe.end_cols, probe.final_iter_is_odd, state), 0);
-            if (bk.termination_reason == RandLAPACK::BKTermination::norm_converged) {
-                printf("RESUME-REFILL rank2: content exit at iteration 1 on this BLAS, leg skipped\n");
-                fflush(stdout);
-                return;
-            }
-        }
         ResumeCheckpoint ck;
         check_resume_equals_single_shot(m, n, k, /*p1=*/1, /*p=*/2, A.data(),
                                         /*expect_narrowed=*/true, &ck);
