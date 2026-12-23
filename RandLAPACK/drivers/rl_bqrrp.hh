@@ -116,6 +116,9 @@ class BQRRP : public BQRRPalg<T, RNG> {
         ///     Stores k integer type pivot index entries.
         ///
         /// @return = 0: successful exit
+        ///         = 1: R_sk(0, 0) was zero, Inf or NaN (the block's sketch underflowed or overflowed, or A holds a
+        ///              NaN) while the block of A is not zero; BQRRP stops there as at a zero block, so rank counts
+        ///              only the columns factored before it
         ///
 
         int call(
@@ -143,7 +146,8 @@ class BQRRP : public BQRRPalg<T, RNG> {
         int64_t internal_nb;
 
         // Relative tolerance of the rank decisions: a block is zero if no entry of its pivot column exceeds tol times
-        // the largest of A's first pivot column; else its rank is the first i with |R_sk(i, i)| < tol * |R_sk(0, 0)|.
+        // the largest of A's first pivot column (every entry of the block, when the sketch's R_sk(0, 0) is zero, Inf
+        // or NaN); else its rank is the first i with |R_sk(i, i)| < tol * |R_sk(0, 0)|.
         // The default is eps. For numerical rank, set tol above the rounding error in A, e.g. 1e-10 in double.
         T tol;
 
@@ -407,6 +411,15 @@ int BQRRP<T, RNG>::call(
                 RandLAPACK::util::col_swap(cols, cols, &J[curr_sz], J_buffer);
             }
 
+            // A zero, Inf or NaN R_sk(0, 0) means the sketch underflowed or overflowed, and its pivot says nothing
+            // about the block, so check the block of A itself. If it is not zero, report the failed sketch.
+            bool sketch_failed = false;
+            if (!(std::abs(A_sk[0]) > (T) 0 && std::isfinite(A_sk[0]))) {
+                for (int64_t jj = 0; !sketch_failed && jj < cols; ++jj)
+                    for (int64_t ii = 0; !sketch_failed && ii < rows; ++ii)
+                        sketch_failed = !(std::abs(A_work[ii + lda * jj]) <= this -> tol * col_ref);
+            }
+
             // Past the rank, the reflectors become the identity and the trailing block of A zero.
             if (this -> rank < std::min(m, n)) {
                 std::fill(&tau[this -> rank], &tau[std::min(m, n)], (T) 0.0);
@@ -420,7 +433,7 @@ int BQRRP<T, RNG>::call(
             delete[] R_tall_qr;
             delete[] T_dat;
             delete[] Work2;
-            return 0;
+            return sketch_failed ? 1 : 0;
         }
 
         // Updating pivots
