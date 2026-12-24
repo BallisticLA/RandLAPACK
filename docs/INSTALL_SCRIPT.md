@@ -53,8 +53,11 @@ Good to know:
   `--no-extras --no-benchmarks`, 3.21 is enough.
 - **Git.**
 - **A backend**, the BLAS/LAPACK library that does the arithmetic:
-  - on Linux, OpenBLAS or Intel oneMKL 2022 or later. oneMKL is chosen by
-    default when `MKLROOT` is set, which loading oneAPI's environment does
+  - on Linux, OpenBLAS 0.3.15 or later, or Intel oneMKL 2022.2 or later
+    (RandLAPACK needs LAPACK 3.9.1 or newer;
+    [DEPENDENCIES.md](DEPENDENCIES.md#lapack-version) lists each library's
+    first release that qualifies). oneMKL is chosen by default when
+    `MKLROOT` is set, which loading oneAPI's environment does
     (`source <oneapi>/setvars.sh`, or only oneMKL's
     `<oneapi>/mkl/latest/env/vars.sh`). Keep it loaded wherever you later
     build or run programs that use RandLAPACK
@@ -388,6 +391,7 @@ details.
 | "static assertion failed: ... index type must match MKL_INT size" | BLAS++ was built LP64 against oneMKL. Rebuild it ILP64: `--blas-int=ilp64` (the default with `--blas=mkl`), or `-Dblas_int=int64` by hand. |
 | "Could not find a package configuration file provided by "blaspp"" (or `lapackpp`, `RandLAPACK`) | The `<package>_DIR` flag names the wrong directory. It must contain `<package>Config.cmake`, sometimes under `lib64` rather than `lib`. |
 | `ctest` reports "No tests were found" | GoogleTest was not found when RandLAPACK was configured. Install it and re-run the installer. |
+| "RandLAPACK needs LAPACK 3.9.1 or newer, but the LAPACK library that LAPACK++ links reports version ..." | The backend is too old. The message names it and the release to upgrade to; [DEPENDENCIES.md, "LAPACK version"](DEPENDENCIES.md#lapack-version) lists the first release of each library that qualifies. Upgrade it, then rebuild BLAS++ and LAPACK++ against it: re-run the installer with `--fresh`. |
 | "unsupported GNU version" from `nvcc` | Your GCC is too new for your CUDA release; see the [compatibility table](DEPENDENCIES.md#cuda-and-gcc-versions). |
 | "Could NOT find OpenMP", configuring your own project on macOS | See [USING.md, "macOS with Homebrew's `libomp`"](USING.md#macos-with-homebrews-libomp). |
 

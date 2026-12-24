@@ -50,8 +50,10 @@ this guide uses (backend, BLAS++, LP64 and ILP64, fork, pin, submodule,
   - MSVC (Visual Studio 2022) on native Windows, with Ninja as the build tool;
     both come with the "Desktop development with C++" workload. See
     [INSTALL_WINDOWS.md](INSTALL_WINDOWS.md).
-- **A backend** (Section 6). On macOS 13.3 or later, Apple Accelerate is
-  built in.
+- **A backend** (Section 6) whose LAPACK is version 3.9.1 or newer, which
+  configuring RandLAPACK checks
+  ([DEPENDENCIES.md, "LAPACK version"](DEPENDENCIES.md#lapack-version)). On
+  macOS 13.3 or later, Apple Accelerate is built in.
 - **Optional:**
   - GoogleTest, Google's C++ testing framework. Without it, RandLAPACK's
     regression tests are not built. Any package manager provides it.
@@ -175,6 +177,7 @@ Other optional flags:
 | `-DRandLAPACK_BUILD_TESTS=OFF` | Skips RandLAPACK's own GoogleTest suite, which is built by default when GoogleTest is found. |
 | `-DSANITIZE_ADDRESS=ON` | Adds AddressSanitizer instrumentation (CI uses it with Debug builds). |
 | `-DRandLAPACK_ENABLE_COVERAGE=ON` | Instruments the test suite for gcov line and branch coverage (GCC only; forces `-O0`; see [CI.md](CI.md#coverage)). |
+| `-DRandLAPACK_SKIP_LAPACK_VERSION_CHECK=ON` | Skips the configure-time check that the backend's LAPACK is version 3.9.1 or newer ([DEPENDENCIES.md](DEPENDENCIES.md#lapack-version)). Use it only for a library that implements 3.9.1 or newer but reports an older version. |
 
 The `extras/` project has a third test switch of its own,
 `-DBUILD_TESTING=OFF`.
@@ -208,10 +211,11 @@ libraries BLAS++ links) and save it while you set up.
 
 ### Intel oneMKL (recommended)
 
-We recommend building BLAS++ and LAPACK++ against Intel oneMKL 2022 or later.
-That version ships CMake configuration files, which are very useful if a
-project of yours combines RandLAPACK with oneMKL, for example to use oneMKL's
-sparse linear algebra.
+We recommend building BLAS++ and LAPACK++ against Intel oneMKL 2022.2 or
+later: older releases report a LAPACK older than 3.9.1, which configuring
+RandLAPACK rejects. oneMKL 2022 and later also ship CMake configuration
+files, which are very useful if a project of yours combines RandLAPACK with
+oneMKL, for example to use oneMKL's sparse linear algebra.
 
 Getting BLAS++ to link oneMKL as intended can be tricky. This configuration
 is known to work. It installs BLAS++ and LAPACK++ into `$HOME/mklpp`; any
@@ -264,7 +268,7 @@ current SDKs).
 - The legacy default is LAPACK 3.2.1, from 2009. Its divide-and-conquer SVD
   (`gesdd`) returns wrong results on Apple Silicon, and it lacks routines
   RandLAPACK requires, such as `orhr_col` and `geqrt` (BQRRP and HQRRP use
-  them).
+  them). Configuring RandLAPACK against it stops with an error.
 - The new interface fixes both, and also provides ILP64.
 
 To build against the new interface:

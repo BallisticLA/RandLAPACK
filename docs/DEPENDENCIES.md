@@ -52,7 +52,10 @@ Other setups may work, but are untested; report results on
   each lane.
 - **ISAAC** rows ran on one compute node of the University of Tennessee's
   ISAAC cluster. They ran `RandLAPACK_tests`, all 492 tests, but not the
-  separate `test_pcgls` check.
+  separate `test_pcgls` check. The OpenBLAS row predates the LAPACK version
+  check ([below](#lapack-version)): OpenBLAS 0.3.12 reports LAPACK 3.9.0, so
+  configure now stops there. Use oneMKL, as in the next row, or OpenBLAS
+  0.3.15 or newer.
 - **GPU.** No CI job builds or runs the GPU code
   ([#215](https://github.com/BallisticLA/RandLAPACK/issues/215)). The GPU row
   is a fresh clone of `main` installed with `install.sh`; all 498 tests
@@ -68,6 +71,46 @@ Other setups may work, but are untested; report results on
 [core-macos]: https://github.com/BallisticLA/RandLAPACK/actions/runs/40406849581
 [core-windows]: https://github.com/BallisticLA/RandLAPACK/actions/runs/40406849425
 [install-script]: https://github.com/BallisticLA/RandLAPACK/actions/runs/40406849467
+
+## LAPACK version
+
+RandLAPACK needs LAPACK 3.9.1 or newer, and configuring RandLAPACK checks
+it. The check calls `ilaver`, the LAPACK routine that returns the LAPACK
+version a library implements, in the library LAPACK++ links. If the version
+is older, configure stops with an error that names the library and the
+release to upgrade to.
+
+- **When the check cannot run** (cross-compiling without an emulator, a
+  library without `ilaver`, runtime libraries the loader cannot find),
+  configure prints a warning and continues.
+- **`-DRandLAPACK_SKIP_LAPACK_VERSION_CHECK=ON`** turns the check off, for a
+  library that implements LAPACK 3.9.1 or newer but reports an older version.
+- **A version that passes is cached** in the build directory, and checked
+  again when the BLAS++ or LAPACK++ install or the compiler changes.
+
+Why 3.9.1: it is the version Apple's new Accelerate interface started from
+(macOS 13.3), and every other supported backend's current release is newer.
+No LAPACK routine that RandLAPACK calls is newer than 3.9.0: the newest are
+`orhr_col` (3.9.0) and `geqrt` and `gemqrt` (3.4.0). So RandLAPACK has no
+code that depends on the LAPACK version above the minimum.
+
+The first release of each library that passes the check:
+
+| Library | First release that passes | What `ilaver` reports | Tested in CI | Known problems |
+|---|---|---|---|---|
+| Intel oneMKL | 2022.2 | 2021.1 to 2022.1: 3.9.0. 2022.2 and 2023.0: 3.10.1. 2026.0 and 2026.1: 3.12.1. | Windows: oneMKL 2026.1, ILP64 | Intel's release notes: 2022.1 took fixes from LAPACK 3.9.1 to 3.10, and 2022.2 is aligned with LAPACK 3.10.1. |
+| OpenBLAS | 0.3.15 | 0.3.8 to 0.3.21: 3.9.0. 0.3.22 to 0.3.25: 3.11.0. 0.3.26 and later: 3.12.0. | Linux: Ubuntu's 0.3.32, LP64 and ILP64 (`libopenblas64`). macOS: Homebrew's, LP64. Windows: 0.3.34, LP64. | 0.3.15 to 0.3.21 contain LAPACK 3.9.1 (0.3.21 contains 3.10.1) but report 3.9.0; configure asks OpenBLAS for its release and accepts them. A 0.3.21 built without a Fortran compiler contains LAPACK 3.9.0 translated to C, and is accepted too. |
+| Apple Accelerate, new interface | macOS 13.3 | 3.9.1; 3.12.0 from macOS 26. | macOS 26, ILP64 and LP64 | Needs BLAS++ built with `-Dblas=accelerate` from the pinned forks ([INSTALL_MANUAL.md](INSTALL_MANUAL.md#apple-accelerate-macos)). |
+| Apple Accelerate, legacy interface | none | 3.2.1 | none | Not supported: its `gesdd` returns wrong results on Apple Silicon, and it lacks `geqrt` and `orhr_col`. Configure stops and explains how to select the new interface. |
+| AMD AOCL-LAPACK (libFLAME) | AOCL 3.1 | 3.0: 3.9.0. 3.1 and 3.2: 3.10.0. 4.0: 3.10.1. 4.1 to 5.0: 3.11.0. 5.1: 3.12.0. 6.0: 3.12.1. | none | |
+| Reference LAPACK (Netlib) | 3.9.1 | its own version, except that 3.12.1 reports 3.12.0 | none | |
+| Others (IBM ESSL, Cray LibSci, Arm Performance Libraries, ...) | not established | not established | none | The check reads `ilaver` from whichever library LAPACK++ links. |
+
+Where these come from: for oneMKL, `ilaver` called from Intel's PyPI
+packages (2021.1.1 to 2023.0.0), from oneMKL 2026.0, and from CI's 2026.1;
+for OpenBLAS, AOCL and reference LAPACK, the `ilaver` source of each
+release, with OpenBLAS 0.3.20 and 0.3.26 also built and called; for
+Accelerate, Apple's documentation and CI's macOS runners.
 
 ## Pinned versions
 
