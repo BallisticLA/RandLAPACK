@@ -176,6 +176,10 @@ sit on a backend of your choice. On Windows the installer supports:
   that, LP64 caps every single matrix dimension at 2^31 - 1 (about 2.1
   billion); [INSTALL_SCRIPT.md, section 6.3](INSTALL_SCRIPT.md#63-does-lp64-limit-randlapack)
   has more.
+- **LAPACK 3.9.1 or newer.** Configuring RandLAPACK checks the backend's
+  LAPACK version ([DEPENDENCIES.md](DEPENDENCIES.md#lapack-version)). The
+  pinned oneMKL and OpenBLAS pass; with `-Backend custom`, use a library
+  that does too, such as AOCL 3.1 or newer.
 - **Paths with spaces work.** The installer hands BLAS++ and LAPACK++ the
   libraries where they are, including a oneMKL at Intel's default location
   (`C:\Program Files (x86)\Intel\oneAPI\mkl\latest`) and `-BlasLibraries` or
