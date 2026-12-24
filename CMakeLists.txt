@@ -51,6 +51,8 @@ include(rl_runtime_dlls)
 find_package(lapackpp REQUIRED)
 # Cache lapackpp location for downstream consumers
 set(RandLAPACK_lapackpp_DIR "${lapackpp_DIR}" CACHE INTERNAL "Location of lapackpp for RandLAPACK consumers")
+# Stop early on a LAPACK older than RandLAPACK supports (3.9.1).
+include(rl_lapack_version)
 
 # Configure RandBLAS.
 #
